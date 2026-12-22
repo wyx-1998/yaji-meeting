@@ -260,7 +260,7 @@ function updateHistoryProgress(data) {
     const latest = byId.get(m.id);
     if (!latest) continue;
     if (!isProcessingStatus(m.status) && m.status === latest.status) continue;
-    for (const key of ['status', 'duration_ms', 'spk_count', 'summary_ready', 'live_minutes_draft', 'live_saving', 'live_text_missing', 'live_disconnected', 'refinement_warning', 'checkpoint_failed', 'live_interrupted', 'recording_gaps', 'polish_progress']) {
+    for (const key of ['status', 'duration_ms', 'spk_count', 'summary_ready', 'live_minutes_draft', 'live_saving', 'live_paused', 'live_text_missing', 'live_disconnected', 'refinement_warning', 'checkpoint_failed', 'live_interrupted', 'recording_gaps', 'polish_progress', 'failed_stage', 'minutes_progress', 'minutes_review_count', 'polish_retry', 'summary_stale']) {
       m[key] = latest[key];
     }
     const row = rows.get(m.id);
@@ -418,6 +418,9 @@ function updateRowStatus(row, m) {
   badge.className = `badge status-badge status-${style}`;
   if (note.textContent !== detail) note.textContent = detail;
   note.classList.toggle('hidden', !detail);
+  const resume = row.querySelector('[data-act="resume"]');
+  resume.classList.toggle('hidden', !canResumeMinutes(m));
+  resume.textContent = m.polish_retry && m.status === 'done' ? '补齐整理版' : '继续整理';
   const duration = row.querySelector('.duration');
   const speakers = row.querySelector('.speaker-count');
   const nextDuration = fmtDuration(m.duration_ms);
@@ -451,6 +454,7 @@ function buildRow(m) {
         <span class="history-progress"></span>
       </div>
       <div class="hactions">
+        <button class="mini hact hidden" type="button" data-act="resume">继续整理</button>
         <button class="mini hact" type="button" data-act="rename">改名</button>
         <button class="mini hact" type="button" data-act="tags">标签</button>
         <button class="mini hact hact-del" type="button" data-act="delete">删除</button>
@@ -480,12 +484,29 @@ function buildRow(m) {
     b.addEventListener('click', e => {
       e.stopPropagation();
       const act = b.dataset.act;
-      if (act === 'rename') openRename(m);
+      if (act === 'resume') resumeMinutes(m, b);
+      else if (act === 'rename') openRename(m);
       else if (act === 'tags') openTags(m);
       else if (act === 'delete') openDelete(m);
     });
   });
   return li;
+}
+
+async function resumeMinutes(m, button) {
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/meetings/' + encodeURIComponent(m.id) + '/resume', { method: 'POST' });
+    const data = await response.json();
+    if (!response.ok || (!data.ok && data.reason !== 'already_running')) {
+      throw new Error(data.detail || '任务状态已变更，请刷新会议列表');
+    }
+    await loadHistory();
+  } catch (err) {
+    showToast(err.message || '恢复失败，请稍后重试', 'error');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function openRename(m) {

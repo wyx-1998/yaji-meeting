@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实时记录 · 伢记</title>
-  <link rel="stylesheet" href="/static/style.css?v=90">
+  <link rel="stylesheet" href="/static/style.css?v=91">
 </head>
 <body class="live-page">
   <header class="top-chrome">
@@ -48,6 +48,13 @@
             </div>
             <span id="live-timer" class="live-timer">00:00</span>
           </div>
+          <button id="live-pause" class="live-pause-btn hidden" type="button" disabled title="暂停录音" aria-label="暂停录音">
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <path class="pause-icon" d="M2 1h3v10H2zM7 1h3v10H7z"/>
+              <path class="resume-icon" d="M2 1l9 5-9 5z"/>
+            </svg>
+            <span>暂停</span>
+          </button>
           <button id="live-stop" class="live-stop-btn hidden" type="button" disabled title="停止记录并生成终版纪要">
             <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true"><rect x="1.5" y="1.5" width="9" height="9" rx="1.8"/></svg>
             <span>停止</span>
@@ -64,7 +71,7 @@
               <button type="button" class="live-mode-btn" role="radio" aria-checked="false" data-mode="mic" data-label="仅麦克风">仅麦克风（线下）</button>
             </div>
           </div>
-          <span id="live-status-line" class="live-status">就绪 · 挂在腾讯会议旁即可开录</span>
+          <span id="live-status-line" class="live-status" role="status">就绪 · 挂在腾讯会议旁即可开录</span>
         </div>
       </div>
       <div id="live-perm-banner" class="live-perm-banner hidden" role="alert">
@@ -140,7 +147,7 @@
   </div>
 
   <script src="/static/access.js?v=1"></script>
-  <script src="/static/common.js?v=90"></script>
-  <script src="/static/live.js?v=90"></script>
+  <script src="/static/common.js?v=92"></script>
+  <script src="/static/live.js?v=93"></script>
 </body>
 </html>

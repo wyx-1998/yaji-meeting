@@ -254,6 +254,13 @@ def get_meeting_meta(meeting_id: str) -> dict | None:
 
 
 def get_meeting(meeting_id: str) -> dict | None:
+    if not is_valid_meeting_id(meeting_id):
+        return None
+    with _meta_lock(meeting_id):
+        return _meeting_snapshot(meeting_id)
+
+
+def _meeting_snapshot(meeting_id):
     meta = get_meeting_meta(meeting_id)
     if not meta:
         return None
@@ -262,8 +269,7 @@ def get_meeting(meeting_id: str) -> dict | None:
         "meta": meta,
         "raw": _read_json(mdir / "raw.json"),
         "processed": _read_text(mdir / "processed.md"),
-        "summary": _read_text(mdir / "summary.md"),
-        "summary_json": _read_json(mdir / "summary.json"),
+        **_published_summary(mdir),
     }
 
 
@@ -273,6 +279,24 @@ def load_json(meeting_id: str, name: str):
 
 def save_json(meeting_id: str, name: str, value) -> None:
     _atomic_write_text(meeting_dir(meeting_id) / name, json.dumps(value, ensure_ascii=False))
+
+
+def minutes_checkpoint(mid, op, key=None, value=None):
+    """每场只存已成功提取的事实。键由该批实际输入和模型配置计算，不保存密钥和完整提示。"""
+    path = meeting_dir(mid) / ".minutes-cache.json"
+    with _meta_lock(mid):
+        if op == "clear":
+            path.unlink(missing_ok=True)
+            return
+        cache = _read_json(path)
+        if not isinstance(cache, dict):
+            cache = {}
+        if op == "read":
+            return cache.get(key)
+        if op != "write":
+            raise ValueError("未知的纪要暂存操作")
+        cache[key] = value
+        save_json(mid, path.name, cache)
 
 
 def save_raw(meeting_id: str, raw: dict) -> None:
@@ -310,16 +334,53 @@ def save_summary(meeting_id: str, md: str) -> None:
     _atomic_write_text(DATA_DIR / meeting_id / "summary.md", md)
 
 
+_PREVIOUS_SUMMARY = ".summary.previous.json"
+
+
+def _published_summary(folder):
+    # 进程在替换两个兼容文件之间退出时，旧稿仍是唯一公开版本。
+    previous = _read_json(folder / _PREVIOUS_SUMMARY)
+    if isinstance(previous, dict) and "summary" in previous and "summary_json" in previous:
+        return {"summary": previous["summary"], "summary_json": previous["summary_json"]}
+    return {"summary": _read_text(folder / "summary.md"), "summary_json": _read_json(folder / "summary.json")}
+
+
+def publish_summary(meeting_id, markdown, structured):
+    """这两个文件是一份纪要。移除上版快照才提交，异常退出后仍可读取上版。"""
+    with _meta_lock(meeting_id):
+        folder = meeting_dir(meeting_id)
+        marker = folder / _PREVIOUS_SUMMARY
+        previous = _published_summary(folder)
+        save_json(meeting_id, _PREVIOUS_SUMMARY, previous)
+        try:
+            save_summary(meeting_id, markdown)
+            save_summary_json(meeting_id, structured)
+            marker.unlink()
+        except Exception:
+            # 兼容直接打开 Markdown 的读者。磁盘不可写时保留快照供应用读取。
+            try:
+                if previous["summary"] is None:
+                    (folder / "summary.md").unlink(missing_ok=True)
+                else:
+                    save_summary(meeting_id, previous["summary"])
+                save_summary_json(meeting_id, previous["summary_json"])
+                marker.unlink(missing_ok=True)
+            except OSError:
+                log.warning("纪要文件未能恢复，继续从上版快照读取")
+            raise
+
+
 def has_final_summary(meta: dict) -> bool:
     """只核对纪要文件，避免首页轮询时加载音频或整篇逐字稿。"""
     mid = meta.get("id")
     if not is_valid_meeting_id(mid) or meta.get("live_minutes_draft"):
         return False
-    folder = DATA_DIR / mid
     try:
-        if (_read_text(folder / "summary.md") or "").strip():
+        with _meta_lock(mid):
+            data = _published_summary(DATA_DIR / mid)
+        if (data["summary"] or "").strip():
             return True
-        structured = _read_json(folder / "summary.json")
+        structured = data["summary_json"]
         return isinstance(structured, dict) and any(structured.get(k) for k in (
             "summary", "key_points", "decisions", "action_items", "open_questions"))
     except (OSError, UnicodeError):

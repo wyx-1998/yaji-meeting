@@ -113,6 +113,108 @@ def check_meeting_progress(page, mid):
     storage.update_meta(mid, polish_progress=None)
 
 
+def check_minutes_resume(browser):
+    """验证失败、继续、进度和只重试整理版，拦截恢复请求避免调用模型。"""
+    mid = storage.create_live_meeting("长会议续跑检查")
+    storage.save_raw(mid, {"sentences": [{"start": 0, "end": 1500, "spk": 0, "text": "先测试。"}]})
+    page = browser.new_page(viewport={"width": 390, "height": 820})
+    attempts = []
+
+    def resume(route):
+        attempts.append(route.request.method)
+        counts = dict(stage="extract", completed=2, total=3)
+        storage.update_meta(mid, status="llm_summarizing", error=None, failed_stage=None, minutes_progress=counts)
+        route.fulfill(json={"ok": True, "action": "retry_llm", "task_id": "test", "status": "llm_summarizing"})
+
+    page.route("**/resume", resume)
+    try:
+        storage.update_meta(mid, status="error", live_refined=True, failed_stage="llm_summarizing",
+                            error="分段提取中断", minutes_progress=dict(stage="extract", completed=1, total=3))
+        page.goto(BASE)
+        row = page.locator(f'#history li[data-id="{mid}"]')
+        expect(row.locator(".status-badge")).to_have_text("转写已完成")
+        expect(row.locator(".history-progress")).to_have_text("第 2/3 段纪要待重试")
+        row.locator('[data-act="resume"]').click()
+        expect(row.locator(".history-progress")).to_have_text("纪要已整理 2/3 段")
+        check("窄屏列表可以继续整理，进度正确", attempts == ["POST"] and
+              page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        storage.update_meta(mid, status="error", failed_stage="llm_summarizing")
+        page.goto(f"{BASE}/m/{urllib.parse.quote(mid)}")
+        expect(page.locator("#summary-md .continue-minutes")).to_be_visible()
+        page.locator("#summary-md .continue-minutes").click()
+        expect(page.locator("#summary-md")).to_contain_text("正在继续整理")
+        check("详情页可继续纪要，不重新识别", attempts == ["POST", "POST"])
+        storage.save_summary(mid, "已生成的会议纪要")
+        storage.update_meta(mid, status="error", failed_stage="llm_polishing")
+        page.goto(BASE)
+        expect(row.locator(".status-badge")).to_have_text("纪要已生成")
+        expect(row.locator(".history-progress")).to_have_text("整理版待重试")
+        check("整理版失败不覆盖纪要状态", True)
+        storage.update_meta(mid, status="done", failed_stage=None, polish_retry="retry",
+                            polish_progress=dict(completed=3, total=3, retained=1))
+        page.reload()
+        expect(row.locator('[data-act="resume"]')).to_have_text("补齐整理版")
+        expect(row.locator(".history-progress")).to_have_text("1 段整理版待重试")
+        check("列表可以只补失败的逐字稿", True)
+    finally:
+        page.close()
+        storage.delete_meeting(mid)
+
+
+def check_live_pause(browser):
+    """模拟桌面采集回调，验证暂停不会结束会议，旧回调也不能混入续录。"""
+    page = browser.new_page(viewport={"width": 390, "height": 780})
+    messages = []
+
+    def listen(ws):
+        def receive(data):
+            messages.append(data)
+            if isinstance(data, str) and json.loads(data).get("action") == "stop":
+                ws.send(json.dumps({"type": "live_minutes_status", "message": "已收到停止"}))
+        ws.on_message(receive)
+
+    page.route("**/api/live/start", lambda r: r.fulfill(json={"meeting_id": "pause-test"}))
+    page.route_web_socket("**/ws/realtime/pause-test", listen)
+    page.add_init_script("""window.__tingjiNativeAudio = true;
+        window.devices = [];
+        window.webkit = {messageHandlers: {tingjiAudio: {postMessage: cmd => {
+            devices.push(cmd);
+            if (cmd.action === 'start')
+                queueMicrotask(() => __onNativeAudioStarted(cmd.mode, cmd.attemptId));
+        }}}};""")
+    try:
+        page.goto(f"{BASE}/live")
+        pause = page.locator("#live-pause")
+        expect(pause).to_be_hidden()
+        page.click("#live-start")
+        expect(pause).to_be_enabled()
+        expect(pause).to_have_text("暂停")
+        chunk = "id => __onNativeAudioChunk(btoa('a'.repeat(32000)), 0, 0, id)"
+        first = page.evaluate("devices.at(-1).attemptId")
+        page.evaluate(chunk, first)
+        pause.click()
+        expect(pause).to_have_text("继续")
+        expect(page.locator("#live-timer")).to_have_text("00:01")
+        assert page.evaluate("devices.at(-1).action") == "stop"
+        assert page.evaluate("__yajiTriggerAutoStart()") == "already_recording"
+        page.evaluate(chunk, first)
+        pause.click()
+        expect(pause).to_have_text("暂停")
+        page.evaluate(chunk, first)
+        page.evaluate(chunk, page.evaluate("devices.at(-1).attemptId"))
+        pause.click()
+        expect(page.locator("#live-timer")).to_have_text("00:02")
+        page.click("#live-stop")
+        expect(page.locator("#live-status-line")).to_contain_text("保存")
+        expect(page.locator("#live-minutes-badge")).to_have_text("已收到停止")
+        commands = [json.loads(x)["action"] for x in messages if isinstance(x, str)]
+        check("暂停、继续、暂停后停止，只有两段音频进入会议",
+              [x for x in commands if x != "audio_levels"] == ["pause", "resume", "pause", "stop"]
+              and len([x for x in messages if isinstance(x, bytes)]) == 2, repr(commands))
+    finally:
+        page.close()
+
+
 def main() -> int:
     if not CHROMIUM.exists():
         print(f"chromium not found at {CHROMIUM}; run `playwright install chromium`")
@@ -143,6 +245,7 @@ def main() -> int:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, executable_path=str(CHROMIUM))
+            check_minutes_resume(browser)
             page = browser.new_page()
             check_manual_summary_entry(page)
             check_meeting_rename(page, mid)
@@ -218,7 +321,7 @@ def main() -> int:
             sj = json.loads(urllib.request.urlopen(f"{BASE}/api/meetings/{qmid}").read())
             check("说话人合并后 spk_count=1", sj["meta"]["spk_count"] == 1, str(sj["meta"]["spk_count"]))
             # U4: 说话人改名走 promptDialog（#msg-modal 带 input）
-            page.click('#speakers-bar .spk-chip')
+            page.click('#speakers-bar .spk-edit-btn')
             page.wait_for_selector("#msg-input", timeout=8000)
             page.fill("#msg-input", "张三")
             page.click("#msg-ok")
@@ -232,6 +335,7 @@ def main() -> int:
             # ===== resume button on error status =====
             storage.update_meta(mid, status="error", error="模拟失败")
             page.reload()
+            page.click('[data-menu-toggle="meeting-more-menu"]')
             page.wait_for_selector("#resume-btn", state="visible", timeout=8000)
             check("error 状态显示「恢复任务」按钮", page.is_visible("#resume-btn"))
 
@@ -262,6 +366,8 @@ def main() -> int:
             storage.update_meta(mid2, status="done", audio_wav="audio.wav", spk_count=2, duration_ms=5500)
             qmid2 = urllib.parse.quote(mid2)
 
+            # 单栏模式下核对从纪要、笔记和议题跳回原文。
+            page.set_viewport_size({"width": 850, "height": 900})
             page.goto(f"{BASE}/m/{qmid2}")
             page.wait_for_selector('.tab-btn[data-tab="summary"]')
             page_errors = []
@@ -276,6 +382,10 @@ def main() -> int:
             page.click("#summary-md .ts-chip")
             page.wait_for_timeout(300)
             check("时间戳 chip 点击无 JS 错误", not page_errors, repr(page_errors))
+            active = page.locator("#transcript .transcript-line.active")
+            expect(active).to_have_count(1)
+            expect(active).to_have_css("border-left-width", "0px")
+            page.click('.tab-btn[data-tab="summary"]')
 
             # -- 总结编辑往返：行尾 [m:ss] 时间戳不丢 --
             page.click("#sum-edit-btn")
@@ -348,6 +458,8 @@ def main() -> int:
                   repr(notes))
 
             # -- 3.3 议题时间轴：渲染/跳转/编辑/删除 --
+            if not page.is_visible("#timelines-box"):
+                page.click("#timelines-toggle-btn")
             page.wait_for_selector("#topic-timeline .topic-seg", timeout=8000)
             segs = page.eval_on_selector_all("#topic-timeline .topic-seg", "els => els.length")
             check("议题时间轴渲染", segs == 2, str(segs))
@@ -385,6 +497,7 @@ def main() -> int:
             check("实时页无引擎选择器", page3.locator("#engine-picker").count() == 0)
             check("实时页开始按钮可用", page3.locator("#live-start").is_enabled())
             page3.close()
+            check_live_pause(browser)
 
             check("0.7 全程无 JS 错误", not page_errors, repr(page_errors))
             storage.delete_meeting(mid2)

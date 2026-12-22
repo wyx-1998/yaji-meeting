@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title id="m-page-title">会议 · 伢记</title>
-  <link rel="stylesheet" href="/static/style.css?v=90">
-  <link rel="stylesheet" href="/static/meeting.css?v=90">
+  <link rel="stylesheet" href="/static/style.css?v=93">
+  <link rel="stylesheet" href="/static/meeting.css?v=92">
 </head>
 <body>
   <header class="top-chrome">
@@ -86,6 +86,10 @@
         </div>
       </div>
 
+      <div id="transcript-review" class="polish-warning hidden" role="status">
+        <span id="review-text"></span>
+        <button type="button" class="mini" id="review-next">核对原话</button>
+      </div>
       <div id="recording-warning" class="polish-warning hidden" role="status"></div>
       <div id="polish-warning" class="polish-warning hidden" role="alert">
         <span id="polish-warning-text"></span>
@@ -132,7 +136,10 @@
           </div>
           <button id="live-draft-refresh" class="mini primary hidden" type="button">刷新终版</button>
         </div>
-        <div id="sum-tools" class="md-tools hidden"><button id="sum-edit-btn" class="mini" type="button">编辑纪要</button></div>
+        <div id="sum-tools" class="md-tools hidden">
+          <button id="sum-review-btn" class="mini hidden" type="button">查看待核对事项</button>
+          <button id="sum-edit-btn" class="mini" type="button">编辑纪要</button>
+        </div>
         <div id="summary-md" class="rendered-md"></div>
       </div>
 
@@ -173,13 +180,17 @@
     <div class="modal-card">
       <h3>编辑句子</h3>
       <p class="hint">双击句子打开此框。保存后原文/导出/对照都会用新文本。</p>
+      <p id="edit-review" class="hint hidden"></p>
       <textarea id="edit-text" rows="4"></textarea>
       <label class="hotword-add">
         说话人 <select id="edit-speaker" aria-label="这句话的说话人"></select>
         <span class="hint">（可改归属或新建说话人）</span>
       </label>
       <label class="hotword-add">
-        <input id="edit-add-hotword" type="checkbox"> 把这句加入热词（提升后续识别准确率）
+        <input id="edit-add-hotword" type="checkbox"> 将选定的人名或术语加入常用词
+      </label>
+      <label id="word-field" class="hotword-add hidden">
+        常用词 <input id="edit-word" type="text" maxlength="24" placeholder="填写或在原话中选词" autocomplete="off">
       </label>
       <div id="edit-hint" class="settings-result"></div>
       <div class="modal-actions">
@@ -229,7 +240,7 @@
       <h3 id="note-modal-title">写笔记</h3>
       <p class="hint" id="note-modal-anchor"></p>
       <textarea id="note-text" rows="5" maxlength="2000" style="width:100%;box-sizing:border-box" aria-label="笔记内容"></textarea>
-      <label class="important-label"><input type="checkbox" id="note-important"> 标记重点，下次生成 AI 纪要时参考</label>
+      <label class="important-label"><input type="checkbox" id="note-important"> 提醒 AI 关注对应原话，笔记内容保留在本机</label>
       <div id="note-hint" class="settings-result"></div>
       <div class="modal-actions">
         <button id="note-delete" type="button" class="danger hidden">删除笔记</button>
@@ -287,7 +298,7 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/marked.min.js?v=1"></script>
-  <script src="/static/common.js?v=90"></script>
-  <script src="/static/meeting.js?v=90"></script>
+  <script src="/static/common.js?v=93"></script>
+  <script src="/static/meeting.js?v=94"></script>
 </body>
 </html>

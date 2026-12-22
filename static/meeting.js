@@ -177,7 +177,7 @@ function tsChipHtml(sec) {
 }
 function summaryItemHtml(x) {
   if (x && typeof x === 'object') {
-    const chips = (x.ts || []).slice(0, 3).map(tsChipHtml).join('');
+    const chips = (x.ts || []).map(tsChipHtml).join('');
     return escapeHtml(applySpkToText(x.text || '')) + (chips ? ' ' + chips : '');
   }
   return escapeHtml(applySpkToText(String(x)));
@@ -185,7 +185,7 @@ function summaryItemHtml(x) {
 // 结构化条目 ↔ 编辑框一行的互转：行尾 [m:ss] 即时间戳，保住编辑往返不丢
 function summaryItemToLine(it) {
   if (it && typeof it === 'object') {
-    return it.text + (it.ts || []).slice(0, 3).map(t => ` [${fmtSec(t)}]`).join('');
+    return it.text + (it.ts || []).map(t => ` [${fmtSec(t)}]`).join('');
   }
   return String(it);
 }
@@ -202,6 +202,18 @@ function summaryLineToItem(line) {
   }
   return ts.length ? { text, ts } : { text };
 }
+function needsMinutesReview(item) {
+  return Boolean(item?.review) || (item?.text || '').startsWith('待核对（');
+}
+
+document.getElementById('sum-review-btn')?.addEventListener('click', () => {
+  const section = document.querySelector('#summary-md .sec-review');
+  if (!section) return;
+  section.tabIndex = -1;
+  section.focus({ preventScroll: true });
+  section.scrollIntoView({ block: 'center' });
+});
+
 function renderSummaryJson(d) {
   if (!d) return '<p class="empty-state">（暂无总结）</p>';
   const section = (title, items, cls) => {
@@ -216,7 +228,9 @@ function renderSummaryJson(d) {
   html += section('核心要点', d.key_points, 'sec-keypoints');
   html += section('关键决议', d.decisions, 'sec-decisions');
   html += section('待办事项', d.action_items, 'sec-actions');
-  html += section('待讨论问题', d.open_questions, 'sec-questions');
+  const questions = Array.isArray(d.open_questions) ? d.open_questions : [];
+  html += section('待讨论问题', questions.filter(q => !needsMinutesReview(q)), 'sec-questions');
+  html += section('纪要待核对', questions.filter(needsMinutesReview), 'sec-review');
   html += '</div>';
   return (d.summary || (d.key_points && d.key_points.length) || (d.decisions && d.decisions.length) || (d.action_items && d.action_items.length) || (d.open_questions && d.open_questions.length))
     ? html : '<p class="empty-state">（暂无总结）</p>';
@@ -505,6 +519,7 @@ document.getElementById('retry-btn').addEventListener('click', () => {
 
 // === 卡死任务手动恢复 ===
 const resumeBtn = document.getElementById('resume-btn');
+let resumeMinutesAvailable = false;
 resumeBtn.addEventListener('click', async () => {
   resumeBtn.disabled = true;
   try {
@@ -519,6 +534,10 @@ resumeBtn.addEventListener('click', async () => {
     } else if (d.action === 'retry_llm' && d.task_id) {
       currentStatus = isProcessingStatus(d.status) ? d.status : 'llm_summarizing';
       resumeBtn.classList.add('hidden');
+      resumeMinutesAvailable = false;
+      document.getElementById('retry-btn').classList.add('hidden');
+      const pending = document.querySelector('#summary-md .continue-minutes');
+      if (pending) pending.parentElement.textContent = '正在继续整理会议纪要…';
       pollStatusIfProcessing();
     } else if ((d.action === 'run_pipeline' || d.action === 'recover_live') && d.task_id) {
       resumeBtn.textContent = '恢复中…';
@@ -583,6 +602,29 @@ document.getElementById('settings-btn').addEventListener('click', async () => {
   if (await confirmLeaveIfDirty()) location.href = '/?settings=1';
 });
 
+let reviewCursor = -1;
+function updateReview(stale) {
+  const count = allSentences.filter(s => s.review).length;
+  const parts = [];
+  if (count) parts.push('实时稿和会后稿有 ' + count + ' 句存在差异。');
+  if (stale) parts.push('原文或会议信息已更新，当前纪要仍为上一版。核对后可重新整理。');
+  document.getElementById('review-text').textContent = parts.join(' ');
+  document.getElementById('transcript-review').classList.toggle('hidden', !parts.length);
+  const btn = document.getElementById('review-next');
+  btn.classList.toggle('hidden', !count);
+  btn.onclick = () => {
+    const candidates = allSentences.map((s, i) => s.review ? i : -1).filter(i => i >= 0);
+    reviewCursor = candidates.find(i => i > reviewCursor) ?? candidates[0];
+    if (reviewCursor != null) jumpToSentence(reviewCursor, true);
+    btn.textContent = count > 1 ? '下一处' : '回听原话';
+  };
+}
+
+function reviewLabel(review) {
+  return '待核对 · ' + review.reasons.join('、') +
+    (review.other ? '　' + review.source + '「' + review.other + '」' : '');
+}
+
 function renderRaw(container, sentences, clickable) {
   container.innerHTML = '';
   if (!sentences || !sentences.length) {
@@ -603,6 +645,14 @@ function renderRaw(container, sentences, clickable) {
       ? `<button type="button" class="note-btn has-notes" data-idx="${i}" title="查看/添加笔记（现有 ${nCnt} 条）">✎ ${nCnt}</button>`
       : `<button type="button" class="note-btn" data-idx="${i}" title="给这句写笔记">✎</button>`;
     div.innerHTML = `<span class="ts">[${fmtTs(s.start)}]</span><span class="spk ${spkClass(s.spk)}">${escapeHtml(spkLabel(s.spk))}</span><span class="text">${escapeHtml(s.text)}</span>${noteBtn}`;
+    if (s.review) {
+      const badge = document.createElement('button');
+      badge.type = 'button';
+      badge.className = 'transcript-check';
+      badge.textContent = reviewLabel(s.review) + '　核对并更正';
+      badge.onclick = ev => { ev.stopPropagation(); editSentence(i); };
+      div.appendChild(badge);
+    }
     container.appendChild(div);
   }
   // v0.7: 事件委托替代每行绑 click/dblclick（长会议数百行时也不再重复重绑），
@@ -884,6 +934,9 @@ function renderAll() {
   const sumEl = document.getElementById('summary-md');
   if (missingTranscript && !hasSummaryContent()) {
     sumEl.textContent = '暂时没有可用的字幕，请在右上角更多操作中重试二次识别。';
+  } else if (resumeMinutesAvailable && !hasSummaryContent()) {
+    sumEl.innerHTML = '<div class="empty-cta"><p class="empty-state">原文已保存，可从上次中断的地方继续整理。</p><button class="primary continue-minutes">继续整理</button></div>';
+    sumEl.querySelector('.continue-minutes').addEventListener('click', () => resumeBtn.click());
   } else if (!currentSummaryJson && !currentSummary && currentStatus === 'asr_done') {
     sumEl.innerHTML = `<div class="empty-cta"><p class="empty-state">语音转写已完成，点击一键生成结构化 AI 会议纪要、决议与待办</p><button class="primary start-polish-btn">一键生成 AI 纪要</button></div>`;
     sumEl.querySelector('.start-polish-btn').addEventListener('click', openPolishSetup);
@@ -921,6 +974,13 @@ let editingTab = null;   // 'processed' | 'summary' | null
 let editDirty = false;
 
 function updateEditButtons() {
+  const reviewBtn = document.getElementById('sum-review-btn');
+  const pending = Array.isArray(currentSummaryJson?.open_questions)
+    ? currentSummaryJson.open_questions.filter(needsMinutesReview).length : 0;
+  if (reviewBtn) {
+    reviewBtn.classList.toggle('hidden', !pending);
+    reviewBtn.textContent = '查看 ' + pending + ' 项待核对';
+  }
   const procTools = document.getElementById('proc-tools');
   const sumTools = document.getElementById('sum-tools');
   if (procTools) procTools.classList.toggle('hidden', !currentProcessed || editingTab === 'processed');
@@ -1341,7 +1401,9 @@ document.getElementById('tab-summary').addEventListener('click', e => {
   if (!chip) return;
   const idx = Number(chip.dataset.idx);
   if (chip.dataset.idx !== undefined && allSentences[idx]) { jumpToSentence(idx, true); return; }
-  seekToSec(chip.dataset.sec);
+  const seconds = Number(chip.dataset.sec);
+  if (allSentences.length && Number.isFinite(seconds)) jumpToSentence(findSentenceIdxAt(seconds), false);
+  seekToSec(seconds);
 });
 
 // === v0.7 (3.3) 议题时间轴：LLM 给初值，人可校正（编辑态点段改属性） ===
@@ -1603,14 +1665,46 @@ let editingIdx = -1;
 const editModal = document.getElementById('edit-modal');
 const editText = document.getElementById('edit-text');
 const editHint = document.getElementById('edit-hint');
+const wordCheck = document.getElementById('edit-add-hotword');
+const wordInput = document.getElementById('edit-word');
+const wordField = document.getElementById('word-field');
+let editingSource;
+function suggestWord() {
+  const before = editingSource.text;
+  const after = editText.value;
+  const selected = after.slice(editText.selectionStart, editText.selectionEnd).trim();
+  if (selected && selected.length <= 24) return selected;
+  let i = 0, j = 0;
+  while (i < before.length && before[i] === after[i]) i++;
+  while (i+j < Math.min(before.length, after.length) &&
+         before[before.length-1-j] === after[after.length-1-j]) j++;
+  const candidate = after.slice(i, after.length-j).trim();
+  return candidate.length >= 2 && candidate.length <= 24 && candidate !== after ? candidate : '';
+}
+wordCheck.onchange = () => {
+  wordField.classList.toggle('hidden', !wordCheck.checked);
+  if (wordCheck.checked) {
+    wordInput.value = suggestWord();
+    wordInput.focus();
+  }
+};
+editText.onselect = () => {
+  if (wordCheck.checked && editText.selectionEnd > editText.selectionStart) wordInput.value = suggestWord();
+};
 function editSentence(idx) {
   if (!allSentences[idx]) return;
   editingIdx = idx;
-  editText.value = allSentences[idx].text;
+  editingSource = allSentences[idx];
+  editText.value = editingSource.text;
+  wordField.classList.add('hidden');
+  wordInput.value = '';
+  const review = document.getElementById('edit-review');
+  review.classList.toggle('hidden', !editingSource.review);
+  review.textContent = editingSource.review ? reviewLabel(editingSource.review) + '。保存即确认下方原话。' : '';
   // P0.3: 说话人下拉（含"新建"用于拆分）
   const sel = document.getElementById('edit-speaker');
   sel.innerHTML = '';
-  for (let i = 0; i < allSpkCount; i++) {
+  for (let i = 0; i < Math.max(allSpkCount, editingSource.spk + 1); i++) {
     const o = document.createElement('option');
     o.value = i; o.textContent = spkLabel(i);
     sel.appendChild(o);
@@ -1631,39 +1725,26 @@ document.getElementById('edit-save').addEventListener('click', async () => {
   const text = editText.value.trim();
   if (!text) { editHint.textContent = '内容不能为空'; editHint.style.color = 'var(--seal)'; return; }
   const sel = document.getElementById('edit-speaker');
-  const speakerChanged = sel && (sel.value === 'new' || Number(sel.value) !== allSentences[editingIdx].spk);
+  const speakerChanged = sel && (sel.value === 'new' || Number(sel.value) !== editingSource.spk);
   try {
     const r = await fetch(`/api/meetings/${meetingId}/sentence`, {
       method: 'PUT', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ index: editingIdx, text })
+      body: JSON.stringify({ index: editingIdx, text, previous: editingSource.text,
+        utterance_id: editingSource.utterance_id ?? null, revision: editingSource.revision ?? 0,
+        speaker: speakerChanged ? (sel.value === 'new' ? 'new' : Number(sel.value)) : undefined,
+        hotword: wordCheck.checked ? wordInput.value.trim() : undefined })
     });
     if (!r.ok) {
       const err = await r.json().catch(() => ({}));
       throw new Error(err.detail || '保存失败');
     }
-    let msg = '已保存';
-    if (document.getElementById('edit-add-hotword').checked) {
-      const d = await fetch('/api/settings/hotwords').then(r => r.json());
-      const words = d.hotwords || [];
-      if (!words.includes(text)) {
-        words.push(text);
-        await fetch('/api/settings/hotwords', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ hotwords: words }) });
-        msg += `，并加入热词（当前共 ${words.length} 个）`;
-      } else {
-        msg += '（热词已存在）';
-      }
-    }
-    // P0.3: 改了说话人 → 走重映射（拆分/重分配）
-    if (speakerChanged) {
-      const newSpk = sel.value === 'new' ? allSpkCount : Number(sel.value);
-      const rr = await fetch(`/api/meetings/${meetingId}/speakers/remap`, {
-        method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ sentences: { [editingIdx]: newSpk } })
-      });
-      const dd = await rr.json().catch(() => ({}));
-      if (!rr.ok) throw new Error(dd.detail || '说话人调整失败');
-      msg += '，已调整说话人';
-    }
+    const saved = await r.json();
+    allSentences[editingIdx] = saved.sentence;
+    updateReview(saved.summary_stale);
+    let msg = wordCheck.checked
+      ? (saved.word_saved ? '已保存原话和常用词' : '原话已保存，常用词写入失败')
+      : '已保存';
+    if (speakerChanged) msg += '，已调整说话人';
     editHint.style.color = 'var(--moss)';
     editHint.textContent = msg;
     setTimeout(() => {
@@ -2114,6 +2195,7 @@ async function load() {
     currentProcessed = data.processed || '';
     currentSummary = data.summary || '';
     currentSummaryJson = data.summary_json || null;
+    updateReview(meta.summary_stale);
     meetingTemplate = meta.template || '';
     document.querySelector('[data-tab="segments"]').classList.toggle('hidden', meta.source !== 'live');
 
@@ -2138,6 +2220,7 @@ async function load() {
       pwEl.classList.add('hidden');
     }
     currentStatus = meta.status;
+    resumeMinutesAvailable = canResumeMinutes(meta);
     missingTranscript = !!meta.live_text_missing;
     liveMinutesDraft = !!meta.live_minutes_draft;
     meetingLoaded = true;
@@ -2147,14 +2230,15 @@ async function load() {
     updateLiveDraftBanner();
     const retryBtn = document.getElementById('retry-btn');
     const processing = PROCESSING_STATUSES;
-    if (!processing.includes(meta.status) && !missingTranscript) {
+    if (!processing.includes(meta.status) && !missingTranscript && (!resumeMinutesAvailable || meta.status === 'done')) {
       retryBtn.classList.remove('hidden');
       retryBtn.textContent = meta.status === 'asr_done' ? '开始整理'
         : (meta.status === 'done' ? '重新整理' : '重试 LLM');
     }
-    if (meta.status === 'error' || (!isProcessingStatus(meta.status) && (meta.live_refined === false || meta.refinement_warning))) {
+    if (resumeMinutesAvailable || meta.status === 'error' || (!isProcessingStatus(meta.status) && (meta.live_refined === false || meta.refinement_warning))) {
       resumeBtn.classList.remove('hidden');
-      if (meta.refinement_warning) resumeBtn.textContent = '重试二次识别';
+      if (resumeMinutesAvailable) resumeBtn.textContent = meta.status === 'done' ? '补齐整理版' : '继续整理';
+      else if (meta.refinement_warning) resumeBtn.textContent = '重试二次识别';
     }
     if (bodyEl) bodyEl.removeAttribute('aria-busy');
     // D14: 主数据到达后立即渲染，不再被慢接口 /templates、/notes、/topics 阻塞首屏

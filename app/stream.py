@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import re
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -9,6 +8,7 @@ from typing import Callable, Optional
 import numpy as np
 
 from app import asr
+from app.text_units import MARKS, protected_edges, punctuation_edits
 from app.config import ASRConfig, Config
 
 log = logging.getLogger(__name__)
@@ -17,8 +17,8 @@ SAMPLE_RATE = 16000
 STRIDE_SAMPLES = 960          # 60ms @ 16kHz
 CHUNK_SIZE = [0, 10, 5]       # 600ms display interval + 300ms lookahead
 CHUNK_STRIDE = CHUNK_SIZE[1] * STRIDE_SAMPLES  # 9600 samples = 600ms
-
-_SENTENCE_END_RE = re.compile(r"([。！？.?!,，;；])")
+PUNC_STEP = 15  # 每新增一批文字再预测标点
+MAX_PARTIAL_CHARS = 60  # 连续没有可用标点时尝试切分，避开词内边界
 
 
 @dataclass
@@ -239,6 +239,10 @@ class StreamEngine:
     def record_audio_levels(self, mode: str, sys_peak: float, mic_peak: float) -> None:
         pass
 
+    async def flush_for_pause(self) -> StreamResult:
+        """收起当前语音段，不结束整场录音。"""
+        return self.snapshot()
+
     async def finalize(self) -> StreamResult:
         raise NotImplementedError
 
@@ -285,7 +289,15 @@ class FunASRStreamEngine(StreamEngine):
         self._partial = ""
         self._partial_start_ms = 0
         self._text_so_far = ""
-        self._last_full_text = ""
+        self._committed_raw = ""
+        self._char_ends = []
+        self._edits = {}
+        self._events = set()
+        self._terms = ()
+        self._pending_mark = ""
+        self._quiet_blocks = 0
+        self._finalized = False
+        self._segment_flushed = False
         self._last_punc_len = 0
         self._last_sentence_audio_byte = 0
         self._speaker_tracker = OnlineSpeakerTracker(cfg)
@@ -300,6 +312,7 @@ class FunASRStreamEngine(StreamEngine):
         asr.acquire_stream_busy()
         self._busy_acquired = True
         if hotwords:
+            self._terms = tuple(hotwords)
             # FunASR streaming expects space-separated characters.
             self._hotword_str = "\n".join(" ".join(list(w)) for w in hotwords)
         # 提前加载并预热首帧（MPS 首次编译 ~1s），避免用户开口后等待
@@ -360,176 +373,184 @@ class FunASRStreamEngine(StreamEngine):
         first = res[0] if isinstance(res, list) else res
         return first if isinstance(first, dict) else {}
 
-    def _split_to_sentences(self, text: str) -> list[str]:
-        """Split streaming text into sentence-like chunks by punctuation."""
-        if not text:
-            return []
-        parts = _SENTENCE_END_RE.split(text)
-        out = []
-        buf = ""
-        for part in parts:
-            if not part:
-                continue
-            if _SENTENCE_END_RE.match(part):
-                buf += part
-                out.append(buf.strip())
-                buf = ""
-            else:
-                buf += part
-        if buf.strip():
-            out.append(buf.strip())
-        return out
+    def _decoded_byte(self):
+        return (len(self._audio) - len(self._chunk_buf)) & ~1
 
-    def _add_text(self, text: str) -> None:
-        """Merge streaming text, handling both incremental and full returns."""
-        if not text:
-            return
-        if text == self._last_full_text:
-            return
-        if not self._last_full_text:
-            self._text_so_far += text
-        elif text.startswith(self._last_full_text):
-            self._text_so_far += text[len(self._last_full_text):]
-        elif self._last_full_text.endswith(text):
-            pass  # shorter repeat, ignore
-        else:
-            # True incremental chunk with no common prefix; append as-is.
-            self._text_so_far += text
-        self._last_full_text = text
-
-    def _append_sentences(self) -> None:
-        """Lock completed sentences from the accumulated streaming text."""
-        text = self._text_so_far
+    def _add_text(self, text: str, *, event_id=None, cumulative=False) -> None:
+        """Paraformer 返回增量。其它适配器必须明确声明累计返回和事件编号。"""
+        if event_id is not None:
+            if event_id in self._events:
+                return
+            self._events.add(event_id)
+        if cumulative:
+            if not text.startswith(self._committed_raw):
+                return
+            tail = text[len(self._committed_raw):]
+            common = 0
+            for a, b in zip(self._text_so_far, tail):
+                if a != b:
+                    break
+                common += 1
+            self._text_so_far = tail[:common]
+            del self._char_ends[common:]
+            self._last_punc_len = 0
+            text = tail[common:]
         if not text:
             return
-        # Keep only newly completed sentences (text that already ended with punctuation
-        # and is no longer at the tail of the stream).
-        split = self._split_to_sentences(text)
-        if not split:
-            return
-        # The last chunk may still grow; lock all but the last one if it has no ending punct.
-        locked = split[:-1]
-        if _SENTENCE_END_RE.search(split[-1]):
-            locked = split
-        if not locked:
-            return
-        cur_byte = len(self._audio)
-        prev_byte = min(self._last_sentence_audio_byte, cur_byte)
-        total_bytes = max(0, cur_byte - prev_byte)
-        valid_locked = [s for s in locked if s]
-        total_chars = max(1, sum(len(s) for s in valid_locked))
-        byte_cursor = prev_byte
-
-        # 句子起止使用实际收到的采样位置。同批确认多句时再按字数分配，不累计估算时长。
-        chars = 0
-        for s in valid_locked:
-            chars += len(s)
-            seg_end = prev_byte + (total_bytes // 2 * chars // total_chars) * 2
-            seg_pcm = bytes(self._audio[byte_cursor:seg_end]) if seg_end > byte_cursor else b""
-            seg_start_ms = byte_cursor // 2 * 1000 // SAMPLE_RATE
-            seg_end_ms = seg_end // 2 * 1000 // SAMPLE_RATE
-            spk_id, spk_label = self._speaker_tracker.assign(seg_pcm, seg_start_ms, seg_end_ms)
-            self._sentences.append({
-                "text": s,
-                "start": seg_start_ms,
-                "end": seg_end_ms,
-                "spk": spk_id,
-                "spk_label": spk_label,
-            })
-            byte_cursor = seg_end
-        self._last_sentence_audio_byte = cur_byte
-        # Drop locked text from the accumulation buffer and reset punctuation watermark.
-        last = locked[-1]
-        idx = text.rfind(last)
-        if idx >= 0:
-            self._text_so_far = text[idx + len(last):].strip()
-        else:
-            self._text_so_far = ""
-        self._last_punc_len = len(self._text_so_far)
+        start = self._char_ends[-1] if self._char_ends else self._last_sentence_audio_byte
+        span = max(0, self._decoded_byte() - start) // 2
+        self._char_ends.extend(start + 2 * (span * i // len(text)) for i in range(1, len(text)+1))
+        self._pending_mark = ""
+        self._text_so_far += text
 
     def _punctuate(self) -> None:
-        """Add punctuation to accumulated text with ct-punc for readable captions."""
-        if not self._text_so_far or len(self._text_so_far) <= self._last_punc_len + 15:
+        raw = self._text_so_far
+        self._edits = {}
+        if len(raw) < self._last_punc_len + PUNC_STEP:
             return
+        self._last_punc_len = len(raw)
         try:
-            model = asr.get_punc_model(self.cfg)
-            res = model.generate(input=self._text_so_far)
-            if res and isinstance(res, list):
-                first = res[0]
-                if isinstance(first, dict):
-                    text = first.get("text", "")
-                    if text:
-                        self._text_so_far = text
-                        self._last_punc_len = len(self._text_so_far)
+            res = asr.get_punc_model(self.cfg).generate(input=raw)
+            if res and isinstance(res[0], dict):
+                self._edits = punctuation_edits(raw, res[0].get("text") or "")
         except Exception as e:
             log.warning("streaming punctuation failed: %s", e)
 
+    def _sentence_ends(self, raw, protected):
+        """优先按有效标点切分。长时间没有可用标点时只确认前段，不虚构标点。"""
+        pos = 0
+        for end, ch in enumerate(raw, 1):
+            added = self._edits.get(end, "")
+            if ch not in MARKS and not added:
+                continue
+            if end in protected or (end < len(raw) and raw[end] in MARKS):
+                continue
+            # 自动尾标点、可能跨块的小数点和弱停顿必须等右侧内容。
+            if end == len(raw) and (added or ch not in "。！？!?"):
+                continue
+            if added and end < len(raw) and raw[end].isdigit() and ch.isdigit():
+                continue
+            pos = end
+            yield end
+
+        # 保留一批新字供下次预测。数字、英文、词库短语跨过切点时等到词尾。
+        while len(raw) - pos >= MAX_PARTIAL_CHARS:
+            end = pos + MAX_PARTIAL_CHARS - PUNC_STEP
+            while end < len(raw) and (end in protected or raw[end] in MARKS):
+                end += 1
+            if len(raw) - end < PUNC_STEP:
+                break
+            pos = end
+            yield end
+
+    def _append_sentences(self, flush=False) -> None:
+        raw = self._text_so_far
+        if not raw:
+            return
+        if len(self._char_ends) != len(raw):
+            self._text_so_far = ""
+            self._char_ends.clear()
+            self._add_text(raw)
+        protected = protected_edges(raw, self._terms)
+        if self._edits.get(len(raw)):
+            self._pending_mark = self._edits[len(raw)]
+        elif flush and self._pending_mark:
+            self._edits[len(raw)] = self._pending_mark
+        ends = list(self._sentence_ends(raw, protected))
+        if flush and (not ends or ends[-1] != len(raw)):
+            ends.append(len(raw))
+        pos = 0
+        for end in ends:
+            text = raw[pos:end].strip()
+            if not text.strip(MARKS):
+                continue
+            added = self._edits.get(end, "")
+            if added and raw[end-1] not in MARKS and end not in protected:
+                text += added
+            start_byte = self._last_sentence_audio_byte
+            end_byte = max(start_byte, self._char_ends[end-1])
+            # 整块停录才吐出的前瞻字属于最后一块录音。时间可与上句重叠，不能延长录音。
+            lookahead = flush and end_byte == start_byte and end_byte > 0
+            if lookahead:
+                last_start = self._sentences[-1]["start"] if self._sentences else 0
+                start_byte = max(last_start * SAMPLE_RATE // 500, end_byte - 2 * CHUNK_STRIDE)
+            start_ms = start_byte * 500 // SAMPLE_RATE
+            end_ms = end_byte * 500 // SAMPLE_RATE
+            spk, label = self._speaker_tracker.assign(bytes(self._audio[start_byte:end_byte]), start_ms, end_ms)
+            self._sentences.append({
+                "utterance_id": f"L{len(self._sentences)+1}", "revision": 0,
+                "text": text, "start": start_ms, "end": end_ms, "spk": spk, "spk_label": label,
+            })
+            if lookahead:
+                self._sentences[-1]["timing"] = "lookahead"
+            self._last_sentence_audio_byte = end_byte
+            pos = end
+        if pos or flush:
+            self._committed_raw += raw if flush else raw[:pos]
+            self._text_so_far = "" if flush else raw[pos:]
+            del self._char_ends[:len(raw) if flush else pos]
+            self._last_punc_len = max(0, self._last_punc_len - pos)
+        self._edits = {}
+
     def _update_partial(self) -> None:
-        """Show only the tail of unconfirmed text so the live caption stays readable."""
-        text = self._text_so_far
-        max_len = 60
-        if len(text) <= max_len:
-            self._partial = text
-        else:
-            self._partial = text[-max_len:]
-        self._partial_start_ms = self.duration_ms()
+        self._partial = self._text_so_far
+        self._partial_start_ms = self._last_sentence_audio_byte * 500 // SAMPLE_RATE
 
     def duration_ms(self) -> int:
         return len(self._audio) // 2 * 1000 // SAMPLE_RATE
 
+    def _consume(self, block, final):
+        result = self._decode(block, is_final=final)
+        text = result.get("text") or ""
+        self._add_text(text, event_id=result.get("event_id"), cumulative=result.get("mode") == "cumulative")
+        # 空返回也可能是解码器仍有前瞻。只在连续 4 个低能量块后确认短尾。
+        quiet = not final and not text and np.max(np.abs(self._pcm_to_float(block))) < 0.004
+        self._quiet_blocks = self._quiet_blocks + 1 if quiet else 0
+        flush = final or self._quiet_blocks >= 4
+        if text or flush or result.get("mode") == "cumulative":
+            if flush and len(self._text_so_far) != self._last_punc_len:
+                self._last_punc_len = 0
+            self._punctuate()
+            self._append_sentences(flush)
+            if flush:
+                self._last_sentence_audio_byte = self._decoded_byte()
+            self._update_partial()
+
     async def feed(self, pcm: bytes) -> StreamResult:
+        if self._finalized:
+            return self.snapshot()
         asr.mark_stream_used()
+        self._segment_flushed = False
         self._audio.extend(pcm)
         self._chunk_buf.extend(pcm)
         while len(self._chunk_buf) >= CHUNK_STRIDE * 2:
             block = bytes(self._chunk_buf[: CHUNK_STRIDE * 2])
             del self._chunk_buf[: CHUNK_STRIDE * 2]
-            result = await asyncio.to_thread(self._decode, block, is_final=False)
-            text = result.get("text", "") or ""
-            self._add_text(text)
-            # Punctuation & online speaker embedding run synchronously — keep off
-            # the event loop so live sessions don't stall HTTP requests.
-            await asyncio.to_thread(self._punctuate)
-            await asyncio.to_thread(self._append_sentences)
-            self._update_partial()
+            await asyncio.to_thread(self._consume, block, False)
+        return self.snapshot()
+
+    async def flush_for_pause(self) -> StreamResult:
+        if self._finalized or self._segment_flushed:
+            return self.snapshot()
+        # 补零只刷新解码器的前瞻，不延长录音。暂停后直接停止也只收尾一次。
+        if self._audio or self._text_so_far:
+            block = bytes(self._chunk_buf) or b"\x00\x00" * 160
+            self._chunk_buf.clear()
+            await asyncio.to_thread(self._consume, block, True)
+        # 续录从同一采样位置开始新语音段，保留已确认句子和发言人聚类。
+        self._cache = {}
+        self._events.clear()
+        self._committed_raw = ""
+        self._pending_mark = ""
+        self._quiet_blocks = 0
+        self._last_punc_len = 0
+        self._segment_flushed = True
         return self.snapshot()
 
     async def finalize(self) -> StreamResult:
-        if self._chunk_buf:
-            block = bytes(self._chunk_buf)
-            self._chunk_buf.clear()
-            result = await asyncio.to_thread(self._decode, block, is_final=True)
-            text = result.get("text", "") or ""
-            self._add_text(text)
-        else:
-            # Flush encoder/decoder lookahead even when audio landed on an exact chunk boundary.
-            result = await asyncio.to_thread(self._decode, b"\x00\x00" * 160, is_final=True)
-            text = result.get("text", "") or ""
-            self._add_text(text)
-        await asyncio.to_thread(self._punctuate)
-        await asyncio.to_thread(self._append_sentences)
-        if self._text_so_far:
-            # Lock any remaining text as a final sentence so it is not lost.
-            cur_byte = len(self._audio)
-            prev_byte = min(self._last_sentence_audio_byte, cur_byte)
-            seg_pcm = bytes(self._audio[prev_byte:cur_byte]) if cur_byte > prev_byte else b""
-            seg_start_ms = prev_byte // 2 * 1000 // SAMPLE_RATE
-            seg_end_ms = cur_byte // 2 * 1000 // SAMPLE_RATE
-            spk_id, spk_label = await asyncio.to_thread(
-                self._speaker_tracker.assign, seg_pcm, seg_start_ms, seg_end_ms
-            )
-            self._sentences.append({
-                "text": self._text_so_far,
-                "start": seg_start_ms,
-                "end": seg_end_ms,
-                "spk": spk_id,
-                "spk_label": spk_label,
-            })
-            self._last_sentence_audio_byte = cur_byte
-            self._text_so_far = ""
-            self._last_punc_len = 0
-        self._update_partial()
-        return self.snapshot()
+        result = await self.flush_for_pause()
+        self._finalized = True
+        return result
 
     def snapshot(self) -> StreamResult:
         return StreamResult(
@@ -544,6 +565,9 @@ class FunASRStreamEngine(StreamEngine):
 
     def pad_silence(self, samples: int) -> None:
         if samples > 0:
+            if self._text_so_far:
+                self._append_sentences(flush=True)
+                self._update_partial()
             self._audio.extend(b"\x00\x00" * samples)
             self._last_sentence_audio_byte = len(self._audio)
 

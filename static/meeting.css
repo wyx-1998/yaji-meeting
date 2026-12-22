@@ -597,7 +597,7 @@ header { flex-shrink: 0; }
 }
 
 /* 纪要时间戳回跳 chip（克制 1px 细框） */
-.ts-chip {
+button.ts-chip {
   display: inline-flex;
   align-items: center;
   margin-left: 6px;
@@ -605,16 +605,16 @@ header { flex-shrink: 0; }
   border: 1px solid var(--border-soft);
   border-radius: 4px;
   background: var(--surface-2);
-  color: var(--ink-faint);
+  color: var(--ink-soft);
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  line-height: 18px;
+  font-size: 11px;
+  line-height: 20px;
   cursor: pointer;
   vertical-align: 1px;
   transition: all var(--tx);
   font-variant-numeric: tabular-nums;
 }
-.ts-chip:hover {
+button.ts-chip:hover {
   background: var(--accent);
   color: var(--accent-fg);
   border-color: var(--accent);
@@ -680,14 +680,30 @@ header { flex-shrink: 0; }
   cursor: pointer;
   font-size: 13.5px;
   line-height: 1.65;
-  border-left: 3px solid transparent;
-  transition: background var(--tx), border-color var(--tx);
+  transition: background var(--tx);
   position: relative;
 }
+.transcript-check {
+  display: block;
+  max-width: 100%;
+  text-align: left;
+  padding: 6px 9px;
+  margin: 6px 0 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  color: var(--seal);
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.transcript-check:hover { background: var(--surface-2); }
+#review-next { flex-shrink: 0; }
+#edit-word { flex: 1; min-width: 0; }
 .transcript-line:hover { background: var(--surface-2); }
 .transcript-line.active {
   background: var(--accent-soft);
-  border-left-color: var(--accent);
 }
 .transcript-line.spk-filtered-out { display: none; }
 .transcript-line .ts {
@@ -732,7 +748,6 @@ header { flex-shrink: 0; }
 /* === 整理版 & Markdown === */
 .proc-seg {
   padding: 12px 14px;
-  border-left: 3px solid transparent;
   border-radius: var(--r-sm);
   margin-bottom: 8px;
   transition: background var(--tx);
@@ -740,7 +755,6 @@ header { flex-shrink: 0; }
 .proc-seg:hover { background: var(--surface-2); }
 .proc-seg.active {
   background: var(--accent-soft);
-  border-left-color: var(--accent);
 }
 
 .rendered-md {

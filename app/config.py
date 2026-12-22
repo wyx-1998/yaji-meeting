@@ -33,6 +33,8 @@ class LLMConfig:
     polish_chunk_minutes: int
     temperature: float
     max_retries: int
+    minutes_input_chars: int = 0  # 0 根据连接选择，正数为显式上限
+    minutes_context_tokens: int = 0  # 代理有更小的上下文限制时填实际值
 
 
 @dataclass
@@ -120,6 +122,8 @@ def load_config(path: str) -> Config:
             polish_chunk_minutes=raw["llm"]["polish_chunk_minutes"],
             temperature=raw["llm"]["temperature"],
             max_retries=raw["llm"]["max_retries"],
+            minutes_input_chars=int(raw["llm"].get("minutes_input_chars", 0)),
+            minutes_context_tokens=int(raw["llm"].get("minutes_context_tokens", 0)),
         ),
         server=ServerConfig(**raw["server"]),
         storage=StorageConfig(**(raw.get("storage") or {})),

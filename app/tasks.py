@@ -1,11 +1,12 @@
 import asyncio
+import copy
 import logging
 import time
 import uuid
 from datetime import datetime
 from typing import Optional
 
-from app import asr, audio, live_checkpoint, live_minutes, llm, storage
+from app import asr, audio, live_checkpoint, live_minutes, llm, minute_batches, minutes, storage, stream, transcript
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +117,9 @@ def get_active_task(meeting_id: str, statuses: Optional[set[str]] = None) -> Opt
 
 
 def claim_meeting_task(meeting_id: str, task_id: str) -> None:
+    previous = _active_meeting_tasks.get(meeting_id)
+    if previous and previous != task_id and previous in _tasks:
+        _tasks[previous]["superseded"] = True
     _active_meeting_tasks[meeting_id] = task_id
 
 
@@ -126,7 +130,7 @@ def release_meeting_task(meeting_id: str, task_id: str) -> None:
 
 def is_current_meeting_task(meeting_id: str, task_id: str) -> bool:
     owner = _active_meeting_tasks.get(meeting_id)
-    return owner is None or owner == task_id
+    return (owner is None or owner == task_id) and not _tasks.get(task_id, {}).get("superseded")
 
 
 def get_progress(task_id: str) -> Optional[dict]:
@@ -180,7 +184,7 @@ def _log_cb(meeting_id: str):
 def _resolve_template_hint(tpl_id: str, purpose: str = "summarize") -> str:
     if not tpl_id:
         return ""
-    for t in storage.load_templates():
+    for t in storage.load_templates() or llm.DEFAULT_TEMPLATES:
         if t.get("id") == tpl_id:
             return llm.template_prompt_block(t, purpose=purpose)
     return ""
@@ -288,13 +292,16 @@ async def _run_asr(task_id, meeting_id, cfg) -> None:
             stop_fake.set()
             await ticker
     asr_s = time.time() - t0
+    storage.save_json(meeting_id, transcript.REFINED, raw)
+    if raw.get("sentences"):
+        raw, _ = transcript.reconcile({}, raw, {}, stream.load_hotwords() or [])
     storage.save_raw(meeting_id, raw)
     storage.update_meta(meeting_id, spk_count=raw.get("spk_count", 0))
     _record_timing(meeting_id, "asr", asr_s)
     update(task_id, progress=ASR_REAL_END)
 
 
-async def _run_polish(task_id, meeting_id, cfg) -> None:
+async def _run_polish(task_id, meeting_id, cfg, *, retry_failed=False) -> None:
     storage.update_meta(meeting_id, status="llm_polishing")
     update(task_id, status="llm_polishing", step="正在整理逐字稿", progress=POLISH_START)
     data = storage.get_meeting(meeting_id)
@@ -319,15 +326,39 @@ async def _run_polish(task_id, meeting_id, cfg) -> None:
     quality = {}
     t0 = time.time()
     ckpt = storage.meeting_dir(meeting_id) / ".polish_cache.json"
+    model = cfg.llm
+    provider = model.api if model.mode == "api" else model.ollama
+    signature = minute_batches.digest(sentences, ctx, hint, str(model.polish_chunk_minutes), str(model.mode),
+                                      str(llm._model_name(model)), str(getattr(provider, "base_url", "")),
+                                      str(getattr(model, "temperature", "")), llm.POLISH_PROMPT)
+    if retry_failed:
+        previous = data.get("processed") or ""
+        parts = previous.split("\n\n---\n\n")
+        if (meta.get("polish_retry") != minute_batches.digest(signature, previous)
+                or len(parts) != len(llm.chunk_sentences(sentences, model.polish_chunk_minutes))):
+            raise ValueError("原文、整理版或设置已变化，已保留当前内容，请重新整理")
+        # 只把成功段作为初值。相同原文和模板下无需再次请求成功的片段。
+        storage.save_json(meeting_id, ckpt.name, {"total": len(parts), "signature": signature,
+                          "chunks": {str(i): part for i, part in enumerate(parts) if " [整理失败]" not in part}})
 
-    md = await asyncio.to_thread(
-        llm.polish, sentences, cfg.llm, on_log=_log_cb(meeting_id),
-        meeting_context=ctx, template_hint=hint, on_quality=quality.update,
-        checkpoint_path=ckpt, on_chunks=on_chunks,
-    )
+    usage = {"stage": "polish"}
+    with llm.measure_usage(usage):
+        md = await asyncio.to_thread(
+            llm.polish, sentences, cfg.llm, on_log=_log_cb(meeting_id),
+            meeting_context=ctx, template_hint=hint, on_quality=quality.update,
+            checkpoint_path=ckpt, on_chunks=on_chunks, signature=signature,
+        )
     if not is_current_meeting_task(meeting_id, task_id):
         return
-    storage.save_processed(meeting_id, md)
+    with storage._meta_lock(meeting_id):
+        current = storage.get_meeting(meeting_id)
+        if (not current or current["raw"] != data["raw"] or current["processed"] != data["processed"]
+                or not is_current_meeting_task(meeting_id, task_id)):
+            append_log(meeting_id, "warn", "生成期间原文或整理版已修改，保留当前内容")
+            return
+        storage.save_processed(meeting_id, md)
+        retry = minute_batches.digest(signature, md) if " [整理失败]" in md else None
+        storage.update_meta(meeting_id, polish_usage=usage, polish_retry=retry)
     try:
         ckpt.unlink(missing_ok=True)
     except Exception:
@@ -344,34 +375,82 @@ async def _run_polish(task_id, meeting_id, cfg) -> None:
     update(task_id, progress=POLISH_END)
 
 
+def _minutes_input(meeting_id, data):
+    if not data:
+        raise ValueError("会议不存在")
+    meta = data["meta"]
+    sentences = (data.get("raw") or {}).get("sentences") or []
+    if not sentences:
+        raise ValueError("缺少有效原文，已保留上次纪要")
+    template = meta.get("template") or "general"
+    return {
+        "sentences": sentences,
+        "names": meta.get("speaker_names") or {},
+        "template": template,
+        "meeting_context": meta.get("meeting_context") or "",
+        "template_hint": _resolve_template_hint(template),
+        "starred": minutes.starred_indices(storage.load_notes(meeting_id), sentences),
+    }
+
+
 async def _run_summarize(task_id, meeting_id, cfg) -> None:
-    storage.update_meta(meeting_id, status="llm_summarizing", polish_progress=None)
+    storage.update_meta(meeting_id, status="llm_summarizing", polish_progress=None,
+                        minutes_progress=None, failed_stage=None, error=None)
     update(task_id, status="llm_summarizing", step="正在生成纪要", progress=ASR_REAL_END)
     data = storage.get_meeting(meeting_id)
-    processed = (data.get("processed") or "").strip() if data else ""
-    if data and (not processed or data["meta"].get("source") == "live") and (data.get("raw") or {}).get("sentences"):
-        # 允许先于整篇润色直接基于带说话人的 raw.json 优先生成终版 AI 纪要，不让长会议润色卡住纪要
-        processed = llm.format_chunk(data["raw"]["sentences"])
-    meta = (data.get("meta") or {}) if data else {}
-    ctx = meta.get("meeting_context") or ""
-    hint = _resolve_template_hint(meta.get("template") or "")
-    highlights = [n["text"] for n in storage.load_notes(meeting_id)
-                  if n.get("important") is True and n.get("text")]
+    inputs = _minutes_input(meeting_id, data)
+    stats = {}
+    completed = []
+    model = copy.deepcopy(cfg.llm)
+    segments = live_minutes.load(meeting_id)
+    live = storage.load_json(meeting_id, transcript.LIVE) or {}
+    cuts = transcript.segment_cuts(live.get("sentences", []), segments)
+
+    def checkpoint(op, key, value):
+        if not is_current_meeting_task(meeting_id, task_id):
+            raise RuntimeError("已由新任务接管")
+        return storage.minutes_checkpoint(meeting_id, op, key, value)
+
+    def report(stage, done, total):
+        if not is_current_meeting_task(meeting_id, task_id):
+            raise RuntimeError("已由新任务接管")
+        label = {"merge": "正在合并纪要", "final": "正在生成整场纪要",
+                 "extract": f"纪要已整理 {done}/{total} 段"}[stage]
+        storage.update_meta(meeting_id, minutes_progress=dict(stage=stage, completed=done, total=total))
+        update(task_id, step=label, progress=ASR_REAL_END + 13 * done // total)
+
     t0 = time.time()
-    result = await asyncio.to_thread(llm.summarize, processed, cfg.llm, _log_cb(meeting_id),
-                                     ctx, hint, highlights=highlights)
+    try:
+        result = await asyncio.to_thread(llm.summarize, "", model, **inputs, segments=segments,
+                                         stats=stats, completed=completed, checkpoint=checkpoint,
+                                         on_progress=report, cuts=cuts)
+    finally:
+        append_log(meeting_id, "info", f"终稿请求统计 {stats}")
+        if completed and _active_meeting_tasks.get(meeting_id) == task_id:
+            try:
+                live_minutes.accept_supplements(meeting_id, completed)
+            except OSError:
+                append_log(meeting_id, "warn", "分段小结未能回填，仍保留终稿生成结果")
     if not result or (isinstance(result, dict) and not llm.has_summary_content(result)):
         raise ValueError("模型未返回有效的正式纪要，请重试")
-    if not is_current_meeting_task(meeting_id, task_id):
-        return
-    if isinstance(result, dict):
-        storage.save_summary_json(meeting_id, result)
-        storage.save_summary(meeting_id, llm.summary_to_md(result))
-    else:
-        storage.save_summary(meeting_id, result)
-        storage.save_summary_json(meeting_id, None)
-    # 终版纪要一落盘立刻摘掉「初版」标记，用户马上就能看终版纪要
-    storage.update_meta(meeting_id, live_minutes_draft=False, status="llm_topics")
+    with storage._meta_lock(meeting_id):
+        if _active_meeting_tasks.get(meeting_id) != task_id:
+            return
+        current = storage.get_meeting(meeting_id)
+        if inputs != _minutes_input(meeting_id, current) or cfg.llm != model:
+            raise ValueError("发言、身份或会议设置已更新，请用最新内容重新生成纪要")
+        if any(data.get(k) != current.get(k) for k in ("summary", "summary_json")):
+            raise ValueError("生成期间纪要已编辑，保留了你的修改")
+        structured = result if isinstance(result, dict) else None
+        storage.publish_summary(meeting_id, llm.summary_to_md(result) if structured else result, structured)
+        pending = sum(1 for row in (structured or {}).get("open_questions", []) if isinstance(row, dict) and row.get("review"))
+        storage.update_meta(meeting_id, live_minutes_draft=False, summary_stale=False,
+                            minutes_usage=stats, minutes_progress=None, minutes_review_count=pending,
+                            status="llm_topics", error=None, failed_stage=None)
+        try:
+            storage.minutes_checkpoint(meeting_id, "clear")
+        except OSError:
+            append_log(meeting_id, "warn", "纪要已保存，未能清理分段缓存")
     _record_timing(meeting_id, "summarize", time.time() - t0)
     update(task_id, status="llm_topics", step="纪要已生成，正在整理议题", progress=SUMMARY_END)
 
@@ -399,11 +478,20 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
     if not parallel_mode:
         storage.update_meta(meeting_id, status="llm_topics")
         update(task_id, status="llm_topics", step="生成议题时间轴", progress=SUMMARY_END)
-    loop = asyncio.get_running_loop()
     t0 = time.time()
-    segs = await loop.run_in_executor(None, llm.segment_topics, sentences, cfg.llm, _log_cb(meeting_id))
+    usage = {"stage": "topics"}
+    with llm.measure_usage(usage):
+        segs = await asyncio.to_thread(llm.segment_topics, sentences, cfg.llm, _log_cb(meeting_id))
+    if is_current_meeting_task(meeting_id, task_id):
+        storage.update_meta(meeting_id, topics_usage=usage)
     _record_timing(meeting_id, "topics", time.time() - t0)
     if segs:
+        if not is_current_meeting_task(meeting_id, task_id):
+            return
+        latest = storage.get_meeting(meeting_id)
+        if not latest or latest.get("raw") != data.get("raw"):
+            append_log(meeting_id, "warn", "发言内容已变化，跳过旧议题结果")
+            return
         # 落盘前再查一次 manual，防止并行期间用户刚手动编辑保存被覆盖（P0-09）
         latest_existing = storage.load_topics(meeting_id)
         if latest_existing and latest_existing.get("manual") and not force:
@@ -427,13 +515,17 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
 async def resume_llm(meeting_id: str, cfg, task_id: str) -> str:
     """仅恢复中断任务时复用终版，主动重新整理仍生成新纪要。"""
     meta = storage.get_meeting_meta(meeting_id) or {}
-    if meta.get("status") in ("llm_polishing", "llm_topics") and storage.has_final_summary(meta):
+    if meta.get("status") == "done" and meta.get("polish_retry"):
+        return await retry_llm(meeting_id, cfg, task_id, reuse_summary=True, retry_polish=True)
+    stage = meta.get("failed_stage") or meta.get("status")
+    if stage in ("llm_polishing", "llm_topics") and storage.has_final_summary(meta) and not meta.get("summary_stale"):
         append_log(meeting_id, "info", "保留已生成的终版纪要，继续处理未完成的部分")
         return await retry_llm(meeting_id, cfg, task_id, reuse_summary=True)
     return await retry_llm(meeting_id, cfg, task_id)
 
 
-async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reuse_summary: bool = False) -> str:
+async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *,
+                    reuse_summary: bool = False, retry_polish: bool = False) -> str:
     if task_id is None:
         task_id = register_task(meeting_id)["task_id"]
     claim_meeting_task(meeting_id, task_id)
@@ -461,32 +553,37 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reus
             if not is_current_meeting_task(meeting_id, task_id):
                 update(task_id, status="done", progress=100, step="已被更新任务替代")
                 return task_id
-            await _safe_topics()
+            if not retry_polish:
+                await _safe_topics()
         else:
             await asyncio.gather(_run_summarize(task_id, meeting_id, cfg), _safe_topics())
         if not is_current_meeting_task(meeting_id, task_id):
             update(task_id, status="done", progress=100, step="已被更新任务替代")
             return task_id
         # 先发布终稿，长时间逐字稿润色前优先补最近收尾片段。
-        if live_minutes.kick(meeting_id, getattr(cfg, "llm", None), newest_only=True):
+        if not retry_polish and live_minutes.kick(meeting_id, getattr(cfg, "llm", None), newest_only=True):
             await live_minutes.finish_current(meeting_id)
-        await _run_polish(task_id, meeting_id, cfg)
+        if retry_polish:
+            await _run_polish(task_id, meeting_id, cfg, retry_failed=True)
+        else:
+            await _run_polish(task_id, meeting_id, cfg)
 
         if not is_current_meeting_task(meeting_id, task_id):
             update(task_id, status="done", progress=100, step="已被更新任务替代")
             return task_id
-        storage.update_meta(meeting_id, status="done", error=None, live_minutes_draft=False)
+        storage.update_meta(meeting_id, status="done", error=None, live_minutes_draft=False, failed_stage=None)
         update(task_id, status="done", progress=100, step="完成")
         _log_stage_summary(meeting_id, "整理完成",
                            ("convert", "转换"), ("asr", "识别"), ("summarize", "总结"), ("polish", "整理"))
     except Exception as e:
         if is_current_meeting_task(meeting_id, task_id):
-            storage.update_meta(meeting_id, status="error", error=str(e))
+            stage = (storage.get_meeting_meta(meeting_id) or {}).get("status")
+            storage.update_meta(meeting_id, status="error", failed_stage=stage, error=str(e))
         update(task_id, status="error", error=str(e))
     finally:
         _parallel_topic_tasks.discard(task_id)
         release_meeting_task(meeting_id, task_id)
-        if is_current_meeting_task(meeting_id, task_id):
+        if not retry_polish and is_current_meeting_task(meeting_id, task_id):
             live_minutes.kick(meeting_id, getattr(cfg, "llm", None))
     return task_id
 
@@ -529,11 +626,7 @@ async def finalize_live(meeting_id: str, result: dict, pcm: bytes, sample_rate: 
 
     # 会中说话人是临时分组，二次识别前暂不推断参会人数。
     sentences = result.get("sentences") or []
-    storage.save_raw(meeting_id, {
-        "text": "".join(s.get("text", "") for s in sentences),
-        "sentences": sentences,
-        "spk_count": 0,
-    })
+    transcript.save_live(meeting_id, sentences)
     storage.update_meta(
         meeting_id,
         status="asr_done",
@@ -628,11 +721,19 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
             update(task_id, status="done", progress=100, step="会议已删除")
             return
         existing_sents = (existing_data.get("raw") or {}).get("sentences") or []
-        refined_sents = (raw or {}).get("sentences") or []
-        if refined_sents or not existing_sents:
-            storage.save_raw(meeting_id, raw)
-            effective_sents = refined_sents
-            spk_count = raw.get("spk_count", 0)
+        if latest_task_id(meeting_id) not in (None, task_id):
+            update(task_id, status="done", step="已被新任务替代")
+            return
+        names = existing_data["meta"].get("speaker_names") or {}
+        refined_sents = [s for s in (raw or {}).get("sentences") or [] if (s.get("text") or "").strip()]
+        if refined_sents:
+            storage.save_json(meeting_id, transcript.REFINED, raw)
+            effective, names = transcript.reconcile(existing_data.get("raw") or {}, raw, names,
+                                                     stream.load_hotwords() or [])
+            effective_sents = effective["sentences"]
+            spk_count = effective["spk_count"]
+            storage.save_raw(meeting_id, effective)
+            transcript.remap_notes(meeting_id, existing_sents, effective_sents)
             append_log(meeting_id, "info",
                        f"二次识别完成：{len(refined_sents)} 句，{spk_count} 位说话人"
                        f"（耗时 {time.time() - t0:.0f}s）")
@@ -642,8 +743,9 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
             spk_count = (existing_data.get("meta") or {}).get("spk_count", 0)
             append_log(meeting_id, "warn",
                        f"二次识别未检出语音，已保留实时识别兜底稿（{len(existing_sents)} 句）")
-        storage.update_meta(meeting_id, status="asr_done",
-                            spk_count=spk_count, live_refined=True, live_text_missing=False, error=None,
+        storage.update_meta(meeting_id, status="asr_done", speaker_names=names,
+                            spk_count=spk_count, live_refined=True, live_text_missing=not effective_sents, error=None,
+                            summary_stale=storage.has_final_summary(existing_data["meta"]),
                             refinement_warning="二次识别未检出语音" if existing_sents and not refined_sents else None)
         _record_timing(meeting_id, "live_asr", time.time() - t0)
     except Exception as e:

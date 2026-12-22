@@ -24,6 +24,10 @@ llm:
   polish_chunk_minutes: 6
   temperature: 0.3
   max_retries: 2
+  # 单次纪要请求字符上限。0 按连接选择，正数沿用手动限制。长会自动分批。
+  minutes_input_chars: 0
+  # 可选，填写当前网关实际上下文 token 数，程序另留输出空间。
+  minutes_context_tokens: 0
 
 server:
   host: "0.0.0.0"

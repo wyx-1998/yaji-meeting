@@ -1,6 +1,7 @@
 import io
 import json
 import time
+import wave
 from pathlib import Path
 from unittest import mock
 
@@ -978,7 +979,7 @@ def test_asr_settings_still_rejects_sidecar(client, monkeypatch):
 
 # --- 断线续录：WS 会话暂存 + 宽限期重连 ---------------------------------------
 
-class _FakeEngine:
+class _FakeEngine(main.stream.StreamEngine):
     """最小流式引擎桩：记 PCM、每喂一帧产一句，支持续录与静音补齐。"""
 
     def __init__(self):
@@ -993,7 +994,7 @@ class _FakeEngine:
 
     async def feed(self, pcm):
         self.audio.extend(pcm)
-        self.sentences.append({"text": f"句{len(self.sentences)}", "start": 0, "end": 100, "spk": 0})
+        self.sentences.append({"text": getattr(self, "line", f"句{len(self.sentences)}"), "start": 0, "end": 100, "spk": 0})
         return main.stream.StreamResult(sentences=list(self.sentences))
 
     async def finalize(self):
@@ -1047,6 +1048,87 @@ def _recv_until_ready(ws):
     assert first["type"] == "status"
     second = ws.receive_json()
     assert second["type"] == "ready"
+
+
+def test_pause_preserves_only_recorded_audio_and_skips_reconnect_gap(client, monkeypatch):
+    """正常录音、暂停重连、继续、再次暂停直接停止，全程只有一份 WAV。"""
+    created = []
+    mid = storage.create_live_meeting("暂停续录")
+    first, second = b"\x11\x00" * 16000, b"\x22\x00" * 8000
+    ignored = b"\x33\x00" * 16000
+    engine = _FakeEngine()
+    engine.record_audio_levels = mock.Mock()
+    engine.flush_for_pause = mock.AsyncMock(side_effect=engine.snapshot)
+    monkeypatch.setattr(main.stream, "make_engine", lambda cfg: created.append(engine) or engine)
+    refine = mock.AsyncMock()
+    monkeypatch.setattr(main.tasks, "_refine_live", refine)
+    monkeypatch.setattr(main.llm, "_chat", mock.Mock(side_effect=AssertionError("暂停不调用模型")))
+    path = f"/ws/realtime/{mid}"
+    with client.websocket_connect(path) as ws:
+        _recv_until_ready(ws)
+        ws.send_bytes(first)
+        assert ws.receive_json()["seq"] == 1
+        for _ in range(2):
+            ws.send_json({"action": "pause"})
+            assert ws.receive_json() == {"type": "recording_state", "paused": True, "duration_ms": 1000}
+        assert engine.flush_for_pause.await_count == 1
+        meta = storage.get_meeting_meta(mid)
+        assert meta["live_paused"] and meta["status"] == "live_recording"
+        assert (storage.meeting_dir(mid) / main.live_checkpoint.PCM).read_bytes() == first
+        ws.send_json({"action": "audio_levels", "mode": "both", "sys": 1})
+        ws.send_bytes(ignored)
+        ws.send_json({"action": "rename_speaker", "spk": 0, "name": "小李"})
+        assert ws.receive_json()["names"] == {"0": "小李"}
+        engine.record_audio_levels.assert_not_called()
+        assert engine.pcm_bytes() == first
+        refine.assert_not_called()
+    _wait_for(lambda: main._live_sessions[mid]["grace_task"] is not None)
+    main._live_sessions[mid]["disconnect_at"] -= 60
+    with client.websocket_connect(path) as ws:
+        restored = ws.receive_json()
+        assert restored["type"] == "resumed" and restored["paused"]
+        assert restored["duration_ms"] == 1000 and len(restored["sentences"]) == 1
+        ws.send_bytes(ignored)
+        for _ in range(2):
+            ws.send_json({"action": "resume"})
+            assert ws.receive_json() == {"type": "recording_state", "paused": False, "duration_ms": 1000}
+        assert not storage.get_meeting_meta(mid)["live_paused"]
+        ws.send_bytes(second)
+        line = ws.receive_json()
+        assert line["seq"] == 2 and line["spk_label"] == "小李"
+        ws.send_json({"action": "pause"})
+        assert ws.receive_json()["duration_ms"] == 1500
+        ws.send_bytes(ignored)
+        ws.send_json({"action": "stop"})
+        assert len(ws.receive_json()["sentences"]) == 2
+    meta = storage.get_meeting_meta(mid)
+    assert meta["duration_ms"] == 1500 and not meta["live_paused"] and not meta["recording_gaps"]
+    assert created == [engine] and engine.padded == 0 and engine.closed
+    assert engine.flush_for_pause.await_count == 2
+    with wave.open(str(storage.meeting_dir(mid) / "audio_live.wav")) as recording:
+        assert recording.getnframes() == 24000
+        assert recording.readframes(24000) == first + second
+    refine.assert_called_once()
+    main.llm._chat.assert_not_called()
+
+
+def test_pause_lost_during_disconnect_never_restores_microphone(client, monkeypatch):
+    created, finalized = _ws_fakes(monkeypatch)
+    mid = storage.create_live_meeting("暂停同时断线")
+    path = f"/ws/realtime/{mid}"
+    with client.websocket_connect(path) as ws:
+        _recv_until_ready(ws)
+        ws.send_bytes(bytes(32000))
+        assert ws.receive_json()["type"] == "sentence"
+    _wait_for(lambda: main._live_sessions[mid]["grace_task"] is not None)
+    main._live_sessions[mid]["disconnect_at"] -= 10
+    with client.websocket_connect(path + "?paused=1") as ws:
+        assert ws.receive_json()["paused"]
+        ws.send_bytes(bytes(32000))
+        ws.send_json({"action": "stop"})
+        assert ws.receive_json()["type"] == "final"
+    assert finalized == [(mid, 32000)] and not created[0].padded
+    assert not storage.get_meeting_meta(mid)["recording_gaps"]
 
 
 def test_realtime_disconnect_parks_and_reconnect_resumes(client, monkeypatch):
@@ -1293,6 +1375,7 @@ def test_live_disconnected_status_and_resumed_segment(client, monkeypatch):
     path = f"/api/meetings/{mid}"
     with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
         _recv_until_ready(ws)
+        created[0].line = "项目进度讨论" * 8  # 单句超过 40 字才需要模型
         ws.send_bytes(bytes(32000))
         assert ws.receive_json()["type"] == "sentence"
         ws.send_json({"action": "refresh_minutes"})

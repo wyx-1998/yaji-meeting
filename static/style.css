@@ -999,6 +999,8 @@ button.tag-chip .x {
   line-height: 1.45;
 }
 .hactions { display: flex; gap: 4px; }
+.history-list .hactions { flex-wrap: wrap; max-width: 100%; justify-content: flex-end; }
+.history-list .hactions button[data-act="resume"] { color: var(--accent); background: var(--accent-soft); }
 .hactions button.mini {
   padding: 3px 8px;
   font-size: 11.5px;
@@ -1173,6 +1175,11 @@ input[type=text].live-title-input:focus {
 .live-rec-badge.disconnected .live-timer {
   color: var(--warn-ink, var(--warn));
 }
+.live-rec-badge.paused .live-eq span {
+  background: var(--ink-faint);
+  height: 4px !important;
+}
+.live-pause-btn,
 .live-stop-btn {
   display: inline-flex;
   align-items: center;
@@ -1187,6 +1194,21 @@ input[type=text].live-title-input:focus {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+}
+.live-pause-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.live-pause-btn.resume {
+  color: var(--accent-fg);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.live-pause-btn.resume:hover:not(:disabled) {
+  background: var(--accent-deep);
+}
+.live-pause-btn.resume .pause-icon,
+.live-pause-btn:not(.resume) .resume-icon {
+  display: none;
 }
 .live-stop-btn:hover:not(:disabled) {
   border-color: rgba(220, 38, 38, 0.35);
@@ -2099,6 +2121,8 @@ button.tag-chip.pool.manage-del:hover { border-color: var(--danger); color: var(
 @media (max-width: 480px) {
   .live-pane-minutes .live-col-label { padding-inline: 10px; gap: 5px; }
   .live-title-row { gap: 5px; }
+  .live-header-actions { gap: 4px; }
+  .live-rec-badge, .live-pause-btn, .live-stop-btn { padding-inline: 6px; }
 }
 
 #recording-range { font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; margin-top: 8px; }

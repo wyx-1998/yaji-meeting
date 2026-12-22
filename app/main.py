@@ -295,6 +295,11 @@ async def task_status(task_id: str):
 
 
 def _meeting_status(meta: dict) -> dict:
+    if meta.get("status") == "error":
+        # 兼容安装升级前，完成精转但在生成终稿前被字符预算拦下的记录。
+        if meta.get("live_refined") and not meta.get("failed_stage") and "终稿输入预算" in (meta.get("error") or ""):
+            meta["failed_stage"] = "llm_summarizing"
+        meta["summary_ready"] = storage.has_final_summary(meta)
     if meta.get("status") in ("llm_polishing", "llm_topics"):
         meta["summary_ready"] = storage.has_final_summary(meta)
     elif meta.get("status") == "done" and not meta.get("polish_progress"):
@@ -1032,6 +1037,12 @@ async def resume_meeting(meeting_id: str, background_tasks: BackgroundTasks):
     live_wav_ready = (storage.meeting_dir(meeting_id) / "audio_live.wav").exists()
     live_refinable = meta.get("live_refined") is False and live_wav_ready
 
+    if status == "done" and meta.get("polish_retry"):
+        if meta.get("summary_stale"):
+            raise HTTPException(409, "原文已修改，请重新整理")
+        task = _start_retry_llm(background_tasks, meeting_id, resume_stage="llm_polishing")
+        return {"ok": True, "action": "retry_llm", "status": "llm_polishing", **task}
+
     if status == "error" and (storage.meeting_dir(meeting_id) / live_checkpoint.PCM).exists():
         try:
             if not await asyncio.to_thread(live_checkpoint.recover, meeting_id, retry=True):
@@ -1056,6 +1067,10 @@ async def resume_meeting(meeting_id: str, background_tasks: BackgroundTasks):
         return {"ok": True, "action": "retry_llm", "status": status, **task}
 
     if status == "error":
+        stage = meta.get("failed_stage")
+        if stage in {"llm_summarizing", "llm_polishing", "llm_topics"} and (data.get("raw") or {}).get("sentences"):
+            task = _start_retry_llm(background_tasks, meeting_id, resume_stage=stage)
+            return {"ok": True, "action": "retry_llm", "status": stage, **task}
         if live_refinable:
             state = tasks.register_task(meeting_id)
             background_tasks.add_task(tasks.recover_live, meeting_id, config, state["task_id"])
@@ -1115,7 +1130,11 @@ async def rename_speakers(meeting_id: str, payload: dict):
     names = payload.get("names", {})
     if not isinstance(names, dict):
         raise HTTPException(400, "说话人名格式错误")
-    storage.update_meta(meeting_id, speaker_names=names)
+    if any(not isinstance(value, str) for value in names.values()):
+        raise HTTPException(400, "说话人姓名应为文本")
+    meta = storage.get_meeting_meta(meeting_id)
+    if names != (meta.get("speaker_names") or {}):
+        storage.update_meta(meeting_id, speaker_names=names, summary_stale=storage.has_final_summary(meta))
     return {"ok": True, "speaker_names": names}
 
 
@@ -1130,6 +1149,11 @@ async def remap_speakers(meeting_id: str, payload: dict):
     data = storage.get_meeting(meeting_id)
     if data is None:
         raise HTTPException(404)
+    return _apply_speaker_changes(meeting_id, data, payload)
+
+
+def _apply_speaker_changes(meeting_id, data, payload):
+    """在同一份已校验的原文上改归属和文字，避免第二次按旧序号写入。"""
     raw = data.get("raw")
     if not raw or not raw.get("sentences"):
         raise HTTPException(400, "尚无识别结果，无法调整说话人")
@@ -1146,7 +1170,8 @@ async def remap_speakers(meeting_id: str, payload: dict):
             raise HTTPException(400, "说话人编号需为整数")
 
     # 1. 单句覆盖（拆分 / 重分配）
-    orig_distinct = sorted({s["spk"] for s in sentences})
+    original = [s["spk"] for s in sentences]
+    orig_distinct = sorted(set(original))
     for k, v in sent_overrides.items():
         idx = _to_int(k)
         if idx < 0 or idx >= len(sentences):
@@ -1161,8 +1186,12 @@ async def remap_speakers(meeting_id: str, payload: dict):
     # 3. 重排成连续 0..k-1（保证前端 speakers bar 的 0..count-1 假设成立）
     distinct = sorted({s["spk"] for s in sentences})
     norm = {old: i for i, old in enumerate(distinct)}
-    for s in sentences:
+    for i, s in enumerate(sentences):
+        if original[i] != s["spk"] or str(i) in sent_overrides or original[i] in mp:
+            s["speaker_manual"] = True
+            s["revision"] = s.get("revision", 0) + 1
         s["spk"] = norm[s["spk"]]
+        s.pop("spk_label", None)
     # original id → 最终归一化 id（经合并链 + 重排），用于 processed.md 引用更新
     def _final_id(o):
         cur, seen = o, set()
@@ -1187,10 +1216,12 @@ async def remap_speakers(meeting_id: str, payload: dict):
             lambda m: "说话人 " + str(full_map.get(int(m.group(1)), int(m.group(1)))),
             processed,
         )
+    raw["spk_count"] = len(distinct)
     storage.save_raw(meeting_id, raw)
     if processed:
         storage.save_processed(meeting_id, processed)
-    storage.update_meta(meeting_id, spk_count=len(distinct), speaker_names=new_names)
+    storage.update_meta(meeting_id, spk_count=len(distinct), speaker_names=new_names,
+                        summary_stale=storage.has_final_summary(data["meta"]))
     return {"ok": True, "spk_count": len(distinct), "speaker_names": new_names}
 
 
@@ -1267,7 +1298,9 @@ async def set_meeting_context(meeting_id: str, payload: dict):
             raise HTTPException(400, "模板格式错误")
         fields["template"] = tpl
     if fields:
-        storage.update_meta(meeting_id, **fields)
+        meta = storage.get_meeting_meta(meeting_id)
+        if any(meta.get(k, "") != v for k, v in fields.items()):
+            storage.update_meta(meeting_id, summary_stale=storage.has_final_summary(meta), **fields)
     return {"ok": True, **fields}
 
 
@@ -1280,18 +1313,57 @@ async def edit_sentence(meeting_id: str, payload: dict):
         idx = int(idx)
     except (TypeError, ValueError):
         raise HTTPException(400, "句子序号格式错误")
-    text = (payload.get("text") or "").strip()
-    if not text:
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip():
         raise HTTPException(400, "句子内容不能为空")
+    text = text.strip()
     data = storage.get_meeting(meeting_id)
     if data is None or data.get("raw") is None:
         raise HTTPException(404, "尚无识别结果，无法编辑")
     sentences = data["raw"].get("sentences") or []
     if idx < 0 or idx >= len(sentences):
         raise HTTPException(400, "句子序号超出范围")
-    sentences[idx]["text"] = text
-    storage.save_raw(meeting_id, data["raw"])
-    return {"ok": True, "index": idx, "text": text}
+    row = sentences[idx]
+    if (("utterance_id" in payload and payload["utterance_id"] != row.get("utterance_id"))
+            or ("revision" in payload and payload["revision"] != row.get("revision", 0))
+            or ("previous" in payload and payload["previous"] != row["text"])):
+        raise HTTPException(409, "这句原话已变化，请刷新后重新核对")
+    term = payload.get("hotword")
+    if term is not None:
+        if (not isinstance(term, str) or term not in text or not 2 <= len(term) <= 24
+                or not re.fullmatch(r"[\w+ .-]+", term)
+                or not re.search(r"[A-Za-z\u4e00-\u9fff]", term)
+                or re.fullmatch(r"[\d一二两三四五六七八九十百千万亿零点.]+(?:元|个|家|天|日|号|年|月)?", term)):
+            raise HTTPException(400, "请从更正后的原话中选取 2 至 24 字的人名或术语，金额和整句不加入词库")
+    changed = text != row["text"] or bool(row.get("review"))
+    if changed:
+        history = row.setdefault("corrections", [])
+        history.append({"text": row["text"], "revision": row.get("revision", 0),
+                        "review": row.pop("review", None)})
+        row.setdefault("utterance_id", "E" + uuid.uuid4().hex[:12])
+        row.update(text=text, manual=True, revision=row.get("revision", 0)+1)
+        data["raw"]["text"] = "".join(s["text"] for s in sentences)
+    if "speaker" in payload:
+        new_spk = payload["speaker"]
+        if new_spk == "new":
+            new_spk = max(s.get("spk", 0) for s in sentences)+1
+        if type(new_spk) is not int or new_spk < 0:
+            raise HTTPException(400, "说话人编号格式错误")
+        _apply_speaker_changes(meeting_id, data, {"sentences": {str(idx): new_spk}})
+    elif changed:
+        storage.save_raw(meeting_id, data["raw"])
+        storage.update_meta(meeting_id, summary_stale=storage.has_final_summary(data["meta"]))
+    saved = False
+    if term:
+        try:
+            words = (await get_hotwords())["hotwords"]
+            if term not in words:
+                storage._atomic_write_text(_hotwords_path(), "\n".join(words + [term]))
+            saved = True
+        except OSError:
+            log.warning("词库保存失败，原话已保留")
+    return {"ok": True, "index": idx, "text": text, "sentence": row, "word_saved": saved,
+            "summary_stale": bool(storage.get_meeting_meta(meeting_id).get("summary_stale"))}
 
 
 def _hotwords_path() -> Path:
@@ -1320,7 +1392,7 @@ async def set_hotwords(payload: dict):
             cleaned.append(w)
     p = _hotwords_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("\n".join(cleaned), encoding="utf-8")
+    storage._atomic_write_text(p, "\n".join(cleaned))
     return {"ok": True, "count": len(cleaned), "duplicates": len(non_empty) - len(cleaned)}
 
 
@@ -1412,7 +1484,9 @@ async def edit_processed(meeting_id: str, payload: dict):
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(400, "整理版内容不能为空")
-    storage.save_processed(meeting_id, text)
+    with storage._meta_lock(meeting_id):
+        storage.save_processed(meeting_id, text)
+        storage.update_meta(meeting_id, polish_retry=None)
     return {"ok": True}
 
 
@@ -1429,16 +1503,15 @@ async def edit_summary(meeting_id: str, payload: dict):
         cleaned = llm.clean_summary_json(sj)
         if not llm.has_summary_content(cleaned):
             raise HTTPException(400, "总结内容不能为空")
-        storage.save_summary_json(meeting_id, cleaned)
-        storage.save_summary(meeting_id, llm.summary_to_md(cleaned))
+        storage.publish_summary(meeting_id, llm.summary_to_md(cleaned), cleaned)
+        storage.update_meta(meeting_id, minutes_review_count=sum(
+            x["text"].startswith("待核对") for x in cleaned.get("open_questions", [])))
         return {"ok": True, "structured": True}
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(400, "总结内容不能为空")
-    storage.save_summary(meeting_id, text)
-    # A manual markdown edit invalidates the structured form; drop it so the
-    # summary tab falls back to rendering this markdown.
-    storage.save_summary_json(meeting_id, None)
+    storage.publish_summary(meeting_id, text, None)
+    storage.update_meta(meeting_id, minutes_review_count=0)
     return {"ok": True, "structured": False}
 
 
@@ -1784,10 +1857,47 @@ async def _capture_segments(mid, sess, snap, *, force=False):
             await sess["send"]({"type": "live_minutes_status", "message": "小结暂存失败，继续录音"})
 
 
+async def _publish_live_result(meeting_id, sess, result, *, checkpoint=False):
+    """正常进音和暂停收尾共用字幕游标，不额外触发整场或分段生成。"""
+    engine, seen, send = sess["engine"], sess["seen"], sess["send"]
+    # P1-06: 先发确定句再发尾部 partial，避免新句清空同帧最新未确认尾字
+    spk_names = sess.get("speaker_names") or {}
+    for seq, s in enumerate(result.sentences[seen:], seen + 1):
+        out_s = dict(s)
+        spk_key = str(out_s.get("spk", ""))
+        if spk_key in spk_names and spk_names[spk_key]:
+            out_s["spk_label"] = spk_names[spk_key]
+        await send({"type": "sentence", "seq": seq, **out_s})
+    if result.partial != sess.get("last_partial", "") or (result.partial and len(result.sentences) != seen):
+        sess["last_partial"] = result.partial
+        sess["partial_rev"] = sess.get("partial_rev", 0) + 1
+        await send({"type": "partial", "text": result.partial,
+                     "partial_rev": sess["partial_rev"], "start_ms": result.partial_start_ms})
+    sess["seen"] = len(result.sentences)
+    cp = sess.get("checkpoint")
+    if cp and (checkpoint or cp.due(result.duration_ms)):
+        was_failed = cp.failed
+        await asyncio.to_thread(cp.write, engine, result)
+        if cp.failed != was_failed:
+            await send({"type": "checkpoint", "failed": cp.failed})
+    await _capture_segments(meeting_id, sess, result)
+
+
+async def _set_live_paused(mid, sess, paused):
+    if paused == sess.get("paused", False):
+        return
+    sess["paused"] = paused
+    storage.update_meta(mid, live_paused=paused)
+    tasks.update(sess["task_id"], step="录音已暂停" if paused else "实时记录中")
+    if paused:
+        result = await sess["engine"].flush_for_pause()
+        await _publish_live_result(mid, sess, result, checkpoint=True)
+
+
 async def _save_recording(mid, sess):
     engine = sess["engine"]
     sess["closed"] = True
-    storage.update_meta(mid, live_saving=True, live_disconnected=False)
+    storage.update_meta(mid, live_saving=True, live_disconnected=False, live_paused=False)
     try:
         snap = await asyncio.wait_for(engine.finalize(), timeout=10.0)
     except Exception:
@@ -1880,20 +1990,29 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             sess["grace_task"] = None
             engine = sess["engine"]
             live_task_id = sess["task_id"]
-            seen = sess["seen"]
             gap_s = max(0, time.time() - (sess.get("disconnect_at") or sess["last_feed_at"]))
-            if gap_s > 3:
-                engine.pad_silence(int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
+            # 暂停命令可能随旧连接丢失。重连可申明暂停，但不能隐式恢复采集。
+            paused = sess.get("paused", False) or ws.query_params.get("paused") == "1"
+            if not paused and gap_s > 3:
+                await asyncio.to_thread(engine.pad_silence, int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
             snap = engine.snapshot()
+            sess["seen"] = len(snap.sentences)
+            sess["last_partial"] = snap.partial
             gaps = (storage.get_meeting_meta(meeting_id) or {}).get("recording_gaps") or []
             if gaps and gaps[-1].get("end_ms") is None:
-                gaps[-1].update(end_ms=snap.duration_ms, seconds=round(gap_s, 1))
+                if paused:
+                    gaps.pop()
+                else:
+                    gaps[-1].update(end_ms=snap.duration_ms, seconds=round(gap_s, 1))
             storage.update_meta(meeting_id, live_disconnected=False, recording_gaps=gaps)
             sess["last_feed_at"] = time.time()
             sess["send"] = _send
             resumed_payload = {
                 "type": "resumed",
+                "paused": paused,
                 "sentences": snap.sentences,
+                "partial": snap.partial,
+                "partial_rev": sess.get("partial_rev", 0),
                 "duration_ms": snap.duration_ms,
                 "speaker_names": dict(sess.get("speaker_names") or {}),
                 "segments": live_minutes.public(live_minutes.load(meeting_id)),
@@ -1920,9 +2039,8 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 await ws.close()
                 return
             engine = stream.make_engine(config)
-            storage.update_meta(meeting_id, status="live_recording")
+            storage.update_meta(meeting_id, status="live_recording", live_paused=False)
             tasks.append_log(meeting_id, "info", "实时记录开始")
-            seen = 0
             live_task_id = tasks.register_task(meeting_id)["task_id"]
             tasks.update(live_task_id, status="live_recording", step="实时记录中")
             now_ts = time.time()
@@ -1930,6 +2048,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 "engine": engine,
                 "task_id": live_task_id,
                 "seen": 0,
+                "paused": False,
                 "started_at": now_ts,
                 "last_feed_at": now_ts,
                 "grace_task": None,
@@ -1943,13 +2062,16 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             need_start_engine = True
             resumed_payload = None
 
-    if resumed_payload is not None:
-        await _send(resumed_payload)
-        tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {resumed_gap_s:.0f}s）")
-
     parked = False
     aborted_empty = False
     try:
+        if resumed_payload is not None:
+            await _send(resumed_payload)
+            if resumed_payload["paused"]:
+                await _set_live_paused(meeting_id, sess, True)
+                tasks.append_log(meeting_id, "info", "实时连接已恢复，录音仍暂停")
+            else:
+                tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {resumed_gap_s:.0f}s）")
         if need_start_engine:
             await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
             await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
@@ -1973,14 +2095,19 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     if len(engine.pcm_bytes()) == 0 and not engine.snapshot().sentences and not storage.load_notes(meeting_id):
                         aborted_empty = True
                     break
-                if cmd.get("action") == "refresh_minutes":
+                if cmd.get("action") in ("pause", "resume"):
+                    paused = cmd["action"] == "pause"
+                    await _set_live_paused(meeting_id, sess, paused)
+                    await _send({"type": "recording_state", "paused": paused,
+                                 "duration_ms": engine.snapshot().duration_ms})
+                elif cmd.get("action") == "refresh_minutes":
                     await _capture_segments(meeting_id, sess, engine.snapshot(), force=True)
                 elif cmd.get("action") == "interval":
                     minutes = cmd.get("interval")
                     if type(minutes) is int and minutes in live_minutes.INTERVALS:
                         sess["timeline"].interval = minutes
                         storage.update_meta(meeting_id, segment_interval=minutes)
-                elif cmd.get("action") == "audio_levels":
+                elif cmd.get("action") == "audio_levels" and not sess.get("paused"):
                     rec_fn = getattr(engine, "record_audio_levels", None)
                     if callable(rec_fn):
                         rec_fn(
@@ -2001,29 +2128,12 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                         storage.update_meta(meeting_id, speaker_names=names)
                         await _send({"type": "speakers", "names": names})
                 continue
+            if sess.get("paused"):
+                continue
             result = await engine.feed(chunk)
             sess["last_feed_at"] = time.time()
             asr.mark_stream_used()
-            # P1-06: 先发确定句再发尾部 partial，避免新句清空同帧最新未确认尾字
-            spk_names = sess.get("speaker_names") or {}
-            for s in result.sentences[seen:]:
-                out_s = dict(s)
-                spk_key = str(out_s.get("spk", ""))
-                if spk_key in spk_names and spk_names[spk_key]:
-                    out_s["spk_label"] = spk_names[spk_key]
-                await _send({"type": "sentence", **out_s})
-            if result.partial:
-                await _send({"type": "partial", "text": result.partial,
-                             "start_ms": result.partial_start_ms})
-            seen = len(result.sentences)
-            sess["seen"] = seen
-            cp = sess.get("checkpoint")
-            if cp and cp.due(result.duration_ms):
-                was_failed = cp.failed
-                await asyncio.to_thread(cp.write, engine, result)
-                if cp.failed != was_failed:
-                    await _send({"type": "checkpoint", "failed": cp.failed})
-            await _capture_segments(meeting_id, sess, result)
+            await _publish_live_result(meeting_id, sess, result)
 
         sess["closed"] = True
         if aborted_empty:
@@ -2039,7 +2149,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
     except WebSocketDisconnect as exc:
         if sess.get("closed"):
             return
-        if engine.snapshot().duration_ms == 0 and not engine.snapshot().sentences and not storage.load_notes(meeting_id):
+        if not sess.get("paused") and engine.snapshot().duration_ms == 0 and not engine.snapshot().sentences and not storage.load_notes(meeting_id):
             # 未收到任何音频/字幕/速记（常见于权限未授予或刚点开就离开）：
             # 直接清理空壳目录，不进 10 分钟宽限期，也不在历史列表留一堆「实时中」幽灵条。
             sess["closed"] = True
@@ -2056,8 +2166,9 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 cp.write(engine, snap)
             meta = storage.get_meeting_meta(meeting_id) or {}
             gaps = meta.get("recording_gaps") or []
-            gaps.append({"start_ms": snap.duration_ms, "end_ms": None,
-                         "at": datetime.now().isoformat(timespec="seconds"), "code": exc.code})
+            if not sess.get("paused"):
+                gaps.append({"start_ms": snap.duration_ms, "end_ms": None,
+                             "at": datetime.now().isoformat(timespec="seconds"), "code": exc.code})
             storage.update_meta(meeting_id, live_disconnected=True, recording_gaps=gaps,
                                 checkpoint_failed=bool(cp and cp.failed))
             tasks.append_log(meeting_id, "warn",
@@ -2068,7 +2179,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         if sess.get("checkpoint") and not sess.get("closed"):
             sess["checkpoint"].write(engine, engine.snapshot())
         sess["closed"] = True
-        storage.update_meta(meeting_id, status="error", error=str(e))
+        storage.update_meta(meeting_id, status="error", live_paused=False, error=str(e))
         tasks.update(live_task_id, status="error", error=str(e), step="失败")
         await _send({"type": "error", "message": str(e)})
         try:

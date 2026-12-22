@@ -93,7 +93,8 @@ def test_segments_skip_silence_and_keep_tail(mid):
     last, = timeline.capture(snap(361000, "原计划", "改期"), {}, force=True)
     assert last["end_ms"] == 361000 and last["start_ms"] == 360000
     assert "source" not in last
-    assert [r["source"] for r in live_minutes.load(mid)] == ["小王：原计划", "改期"]
+    assert [r["points"] for r in live_minutes.load(mid)] == [["小王：原计划"], ["改期"]]
+    assert first["kind"] == last["kind"] == "quote" and not timeline.waiting
     assert not storage.get_meeting(mid)["summary_json"]
 
 
@@ -122,18 +123,19 @@ async def test_timeout_does_not_block_new_chunk_or_replace_final(mid, monkeypatc
     storage.save_summary(mid, "已确认的终稿")
     tl = live_minutes.Timeline(mid, 1)
     session = {"timeline": tl}
-    tl.capture(snap(60000, "第一批"), {})
+    tl.capture(snap(60000, "第一批" * 20), {})
     assert live_minutes.kick(mid, main.config.llm, session)
     await live_minutes.finish_current(mid)
-    assert tl.retry_at > time.monotonic()
-    assert not live_minutes.kick(mid, main.config.llm, session)
+    assert live_minutes.load(mid)[0]["points"] == ["第一批" * 20]
     assert len(requests) == 1
     assert live_minutes.load(mid)[0]["status"] == "failed"
-    tl.capture(snap(120000, "第一批", "第二批"), {})
-    tl.retry_at = 0
+    tl.capture(snap(120000, "第一批" * 20, "第二批" * 20), {})
     live_minutes.kick(mid, main.config.llm, session)
     await live_minutes.finish_current(mid)
     assert "第一批" not in requests[1] and "第二批" in requests[1]
+    assert len(requests) == 2
+    assert live_minutes.kick(mid, main.config.llm, retry_id=1)
+    await live_minutes.finish_current(mid)
     assert len(requests) == 3
     assert all(row["status"] == "ready" for row in live_minutes.load(mid))
     assert storage.get_meeting(mid)["summary"] == "已确认的终稿"
@@ -149,17 +151,17 @@ async def test_slow_model_keeps_concurrent_tail(mid, monkeypatch):
     monkeypatch.setattr(llm, "summarize_segment", lag)
     tl = live_minutes.Timeline(mid, 1)
     sess = {"timeline": tl}
-    tl.capture(snap(60000, "原定"), {})
+    tl.capture(snap(60000, "原定" * 21), {})
     live_minutes.kick(mid, main.config.llm, sess)
     assert await asyncio.to_thread(started.wait, 3)
     assert not live_minutes.kick(mid, main.config.llm, sess)
     sess["closed"] = True
-    tl.capture(snap(61000, "原定", "取消"), {}, force=True)
+    tl.capture(snap(61000, "原定" * 21, "取消" * 21), {}, force=True)
     release.set()
     await live_minutes.finish_current(mid)
     rows = live_minutes.load(mid)
     assert [r["status"] for r in rows] == ["ready", "pending"]
-    assert rows[1]["source"] == "取消"
+    assert rows[1]["source"] == "取消" * 21
 
 
 async def test_offline_error_uses_streaming_transcript_and_only_starred_notes(mid, monkeypatch):
@@ -170,7 +172,7 @@ async def test_offline_error_uses_streaming_transcript_and_only_starred_notes(mi
     monkeypatch.setattr(tasks.asr, "transcribe", mock.Mock(side_effect=TypeError("torch.float32")))
     monkeypatch.setattr(tasks, "_run_topics", mock.AsyncMock())
     monkeypatch.setattr(tasks, "_run_polish", mock.AsyncMock())
-    chat = mock.Mock(return_value='{"summary": "会后正式纪要"}')
+    chat = mock.Mock(return_value='{"summary":"会后正式纪要","key_points":[],"decisions":[],"action_items":[],"open_questions":[]}')
     monkeypatch.setattr(llm, "_chat", chat)
     await tasks._refine_live(mid, "audio_live.wav", 1000, main.config, None)
     prompt = chat.call_args.args[0]
@@ -206,14 +208,14 @@ def test_segments_api_and_note_flags(tmp_path, monkeypatch):
         live_minutes.Timeline(mid).capture(snap(180000, "文本"), {})
         segments = client.get(path + "/live-segments").json()["segments"]
         assert len(segments) == 1 and "source" not in segments[0]
-        assert client.post(path + "/live-segments/1/retry").status_code == 409
+        assert client.post(path + "/live-segments/1/retry").status_code == 404
 
 
 async def test_tail_generated_after_final_before_long_polish(mid, monkeypatch):
     order = []
     tl = live_minutes.Timeline(mid)
-    tl.capture(snap(2000, "改为周四"), {}, force=True)
-    storage.save_raw(mid, {"sentences": snap(2000, "改为周四").sentences})
+    tl.capture(snap(2000, "原定周三", "改为周四"), {}, force=True)
+    storage.save_raw(mid, {"sentences": snap(2000, "原定周三", "改为周四").sentences})
 
     def final(*args, **kwargs):
         order.append("正式纪要")
@@ -245,7 +247,7 @@ def test_crash_only_queues_unsummarized_tail(mid):
     cp.write(SimpleNamespace(pcm_bytes=lambda: bytes(65000 * 32)), snap(65000, "原计划", "取消"))
     assert live_checkpoint.recover(mid)
     rows = live_minutes.load(mid)
-    assert [x["source"] for x in rows] == ["原计划", "取消"]
+    assert [x["points"][0] for x in rows] == ["原计划", "取消"]
     assert rows[1]["start_ms"] == 60000 and rows[1]["end_ms"] == 65000
 
 

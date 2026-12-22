@@ -69,11 +69,18 @@ function statusLabel(s) {
   }[s] || s;
 }
 
+function canResumeMinutes(m) {
+  if (m.status === 'done' && m.polish_retry && !m.summary_stale) return true;
+  return m.status === 'error' && !m.live_text_missing &&
+    ['llm_summarizing', 'llm_topics', 'llm_polishing'].includes(m.failed_stage);
+}
+
 // 进度分母是全部分段，分子包含已保留原文的段，不将当前请求计为已处理。
 function meetingStatus(m) {
   if (m.status === 'live_recording') {
     if (m.live_saving) return { label: '正在保存录音', detail: '', style: 'pending' };
     if (m.live_disconnected) return { label: '录制中断', detail: '等待重连，当前未录制', style: 'error' };
+    if (m.live_paused) return { label: '录音已暂停', detail: m.checkpoint_failed ? '录音暂存失败' : '', style: 'pending' };
     return { label: '录制中', detail: m.checkpoint_failed ? '录音暂存失败' : '', style: 'live_recording' };
   }
   const polishing = m.status === 'llm_polishing';
@@ -83,6 +90,28 @@ function meetingStatus(m) {
   if (polishing && p?.total > 0) label += ` ${p.completed}/${p.total}`;
   const notes = ready ? [label] : [];
   if (m.live_text_missing) return { label: '录音已保存', detail: '转写失败，请重试识别', style: 'error' };
+  const mp = m.minutes_progress;
+  if (canResumeMinutes(m)) {
+    if (m.status === 'done') {
+      return { label: '纪要已生成', detail: (p?.retained || 1) + ' 段整理版待重试', style: 'pending' };
+    }
+    if (m.summary_ready && m.failed_stage !== 'llm_summarizing') {
+      return { label: '纪要已生成', detail: m.failed_stage === 'llm_polishing' ? '整理版待重试' : '议题待重试', style: 'pending' };
+    }
+    const detail = mp?.stage === 'extract' && mp.completed < mp.total
+      ? '第 ' + (mp.completed + 1) + '/' + mp.total + ' 段纪要待重试'
+      : (mp?.stage === 'merge' ? '纪要合并待重试' : '纪要生成失败');
+    return { label: m.refinement_warning ? '已保存实时字幕' : '转写已完成', detail, style: 'pending' };
+  }
+  if (m.status === 'llm_summarizing' && mp) {
+    const detail = mp.stage === 'extract' ? '纪要已整理 ' + mp.completed + '/' + mp.total + ' 段'
+      : (mp.stage === 'merge' ? '正在合并纪要' : '正在生成纪要');
+    return { label: m.refinement_warning ? '已保存实时字幕' : '转写已完成', detail, style: 'pending' };
+  }
+  if ((ready || m.status === 'done') && m.minutes_review_count > 0) {
+    notes.push(m.minutes_review_count + ' 项待核对');
+    if (m.status === 'done') label = '纪要已生成';
+  }
   if (m.refinement_warning) notes.push('使用实时字幕');
   if (m.live_interrupted) notes.push('已恢复中断前录音');
   else if (m.recording_gaps?.length) notes.push('录制曾中断');
@@ -579,7 +608,7 @@ function segmentMarkup(row, canRetry = false) {
   const title = ready ? row.topic : row.status === 'generating' ? '正在生成小结…'
     : row.status === 'failed' ? '小结暂未生成，已保留字幕' : '等待生成小结';
   const retry = !ready && canRetry ? '<button type="button" class="mini" data-retry="' + Number(row.id) + '">补生成</button>' : '';
-  const items = ready ? '<ul>' + row.points.map(p => '<li>' + escapeHtml(p) + '</li>').join('') + '</ul>' : '';
+  const items = row.points?.length ? '<ul>' + row.points.map(p => '<li>' + escapeHtml(p) + '</li>').join('') + '</ul>' : '';
   return '<section class="segment-row"><div class="segment-heading">' +
     '<button type="button" class="segment-time" title="定位这段发言" data-start="' + Number(row.start_ms) + '">' +
     segmentRange(row) + '</button><strong>' + escapeHtml(title) + '</strong>' + retry + '</div>' + items + '</section>';

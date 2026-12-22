@@ -19,7 +19,7 @@ public enum MainWindowMode
 public partial class MainWebWindow : Window
 {
     private readonly ServiceManager _manager;
-    private readonly NativeAudioCapturer _audioCapturer = new();
+    private NativeAudioCapturer _audioCapturer = new();
 
     private MainWindowMode _layoutMode = MainWindowMode.Full;
     private bool _isPinned;
@@ -403,6 +403,9 @@ public partial class MainWebWindow : Window
             var mode = NativeAudioCapturer.ParseMode(modeStr);
             int attemptId = root.TryGetProperty("attemptId", out var ap) && ap.TryGetInt32(out int parsed) ? parsed : 0;
 
+            // 暂停前的 WASAPI 回调可能仍在排队，续录不复用旧缓冲。
+            _audioCapturer.Dispose();
+            _audioCapturer = new NativeAudioCapturer();
             _audioCapturer.Start(
                 mode,
                 onChunk: (pcmBytes, sysPeak, micPeak) =>

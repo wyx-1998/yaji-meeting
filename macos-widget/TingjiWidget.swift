@@ -539,7 +539,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var layoutMode: MainWindowMode = .full
     private var isPinned: Bool = false
-    private let audioCapturer = NativeAudioCapturer()
+    private var audioCapturer = NativeAudioCapturer()
 
     init(manager: TingjiServiceManager) {
         self.manager = manager
@@ -815,6 +815,9 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
             let modeStr = (body["mode"] as? String) ?? "both"
             let mode = CaptureMode(rawValue: modeStr) ?? .both
             let attemptId = (body["attemptId"] as? Int) ?? 0
+            // ScreenCaptureKit 异步停录。续录使用独立缓冲，旧设备回调不能写入新段。
+            audioCapturer.stop()
+            audioCapturer = NativeAudioCapturer()
             audioCapturer.start(
                 mode: mode,
                 onChunk: { [weak self] data, sysPeak, micPeak in

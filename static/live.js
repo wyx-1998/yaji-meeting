@@ -10,8 +10,10 @@ const recordedMs = () => Math.floor(sentSamples / 16);
 let stopFallbackTimer = null;  // B6: stop 后等不到 final 的兜底跳转
 
 // 断线续录与代次状态：断线不跳走，自动重连，服务端宽限期内复用同一引擎无缝续录
-let sessionGen = 0;            // 每次 start/stop 递增，防旧音频回调/权限异步复活界面（P0-04/P0-05）
+let sessionGen = 0;            // 每次启停采集递增，隔离旧设备回调和异步授权
 let stopping = false;          // 用户点了停止：其后的 onclose 是正常收尾
+let paused = false;            // 本机已停止收音，连接和会议保持不变
+let resuming = false;          // 设备重新打开前仍处于暂停状态
 let stopNavigateUrl = null;    // 若用户通过返回列表触发停止，收尾后跳回该地址（L08）
 let disconnected = false;      // 当前处于断线重连中
 let disconnectAt = 0;
@@ -44,6 +46,7 @@ let captureMode = hasNativeAudio ? (savedCaptureMode || "both") : "mic";
 let usingNativeCapture = false;
 const liveSegments = new Map();
 let liveSentenceCount = 0;
+let partialRevision = 0;
 let hasSentAudio = false;
 let unreadLines = 0;
 let lastSavedTitle = "";
@@ -137,6 +140,15 @@ function updateMeters(sysPeak, micPeak) {
 }
 
 function updateLiveActionButtons() {
+  const pauseBtn = $("live-pause");
+  const active = isRecordingActive();
+  pauseBtn.classList.toggle("hidden", !active);
+  pauseBtn.disabled = !active || resuming || disconnected || ws?.readyState !== WebSocket.OPEN;
+  pauseBtn.classList.toggle("resume", paused);
+  pauseBtn.querySelector("span").textContent = paused ? "继续" : "暂停";
+  pauseBtn.title = paused ? "继续录音" : "暂停录音";
+  pauseBtn.setAttribute("aria-label", pauseBtn.title);
+  $("live-rec-active").classList.toggle("paused", paused);
   const hasMinutes = [...liveSegments.values()].some(row => row.status === "ready");
   const hasLines = liveSentenceCount > 0;
   const copyMin = $("live-copy-minutes-btn");
@@ -159,6 +171,22 @@ window.__onNativeAudioStarted = (mode, attemptId) => {
   // P0-04: 校验代次与状态，阻断停录后迟到的旧启动回调复活界面
   if (!usingNativeCapture || stopping || !meetingId) return;
   if (attemptId !== undefined && attemptId !== null && Number(attemptId) !== sessionGen) return;
+  const label = mode === "both" ? "双路内录中（会议+麦）" : (mode === "system" ? "系统声音内录中" : "麦克风录音中");
+  captureStarted(label);
+};
+
+function captureStarted(label) {
+  if (paused) {
+    if (!resuming || disconnected || ws?.readyState !== WebSocket.OPEN) {
+      releaseCapture();
+      return;
+    }
+    // 同一连接按序处理，继续指令排在第一帧音频之前。
+    ws.send(JSON.stringify({ action: "resume" }));
+    paused = false;
+    resuming = false;
+    document.title = origTitle;
+  }
   showPermBanner("", false);
   clearLiveError();
   $("live-start").classList.add("hidden");
@@ -172,13 +200,13 @@ window.__onNativeAudioStarted = (mode, attemptId) => {
   setModeButtonsDisabled(true);
   if (!startTime) startTime = Date.now();
   if (!timerInterval) timerInterval = setInterval(updateTimer, 1000);
-  const label = mode === "both" ? "双路内录中（会议+麦）" : (mode === "system" ? "系统声音内录中" : "麦克风录音中");
+  updateTimer();
   setStatus(label);
   updateLiveActionButtons();
-};
+}
 
 window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
-  if (!usingNativeCapture || stopping) return;
+  if (!usingNativeCapture || paused || stopping) return;
   if (attemptId !== undefined && attemptId !== null && Number(attemptId) !== sessionGen) return;
   const sp = Number(sysPeak || 0);
   const mp = Number(micPeak || 0);
@@ -201,11 +229,22 @@ window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
 };
 
 window.__onNativeAudioError = (msg, needsScreenPerm, attemptId) => {
+  if (!usingNativeCapture || stopping) return;
   if (attemptId !== undefined && attemptId !== null && Number(attemptId) !== sessionGen) return;
-  if (needsScreenPerm) {
-    showPermBanner(msg, true);
-  } else {
-    showLiveError(msg);
+  captureFailed(msg, needsScreenPerm);
+};
+
+function captureFailed(msg, needsScreenPerm = false) {
+  if (needsScreenPerm) showPermBanner(msg, true);
+  else showLiveError(msg);
+  if (paused) {
+    // 续录失败时保留原会话，仍可点继续重试，或者直接停止保存。
+    sessionGen += 1;
+    resuming = false;
+    releaseCapture();
+    setStatus("已暂停 · 请重试或停止保存", "warn");
+    updateLiveActionButtons();
+    return;
   }
   setStatus("音频采集未就绪", "err");
   cleanupAudio(false);
@@ -226,7 +265,7 @@ window.__onNativeAudioError = (msg, needsScreenPerm, attemptId) => {
   }
   if (unstarted) meetingId = null;
   updateLiveActionButtons();
-};
+}
 
 function defaultLiveTitle() {
   const d = new Date();
@@ -341,7 +380,7 @@ function renderLiveNotes() {
       ? `<button class="mini note-retry" type="button" data-note-retry="${n.id}">重试</button>`
       : "";
     return `<div class="live-note-chip${failed ? " is-failed" : ""}" title="${escapeHtml(n.error || "")}">` +
-      `<button class="note-star" type="button" aria-pressed="${n.important}" data-mark="${n.id}" aria-label="标记重点，供会后 AI 纪要参考" title="星标内容将供会后 AI 纪要参考" ${n.status === "sending" ? "disabled" : ""}>${n.important ? "★" : "☆"}</button>` +
+      `<button class="note-star" type="button" aria-pressed="${n.important}" data-mark="${n.id}" aria-label="标记重点，供会后 AI 纪要参考" title="星标用于定位附近发言，笔记内容不发送给模型" ${n.status === "sending" ? "disabled" : ""}>${n.important ? "★" : "☆"}</button>` +
       `<span class="ts">${escapeHtml(n.ts || "速记")}</span>` +
       `<span class="note-body">${escapeHtml(n.text)}</span>` +
       `${stateLabel ? `<span class="note-state">${escapeHtml(stateLabel)}</span>` : ""}` +
@@ -366,7 +405,7 @@ function renderLiveNotes() {
 function setImportant(on) {
   $("note-important").setAttribute("aria-pressed", String(on));
   $("note-important").textContent = on ? "★" : "☆";
-  $("live-note-input").placeholder = on ? "重点速记，供会后 AI 纪要参考…" : "个人速记，点星标记重点…";
+  $("live-note-input").placeholder = on ? "重点速记，提醒 AI 关注这段发言…" : "个人速记，点星标记重点…";
 }
 $("note-important").addEventListener("click", () => {
   setImportant($("note-important").getAttribute("aria-pressed") !== "true");
@@ -564,7 +603,7 @@ function renderLiveSegments(rows) {
   if (offset > 30) scroll.scrollTop = offset + scroll.scrollHeight - prev;
   const ready = all.filter(row => row.status === "ready").length;
   const busy = all.some(row => row.status === "generating");
-  setLiveMinutesMeta(busy ? "正在小结…" : ready + " 段已生成", busy);
+  setLiveMinutesMeta(busy ? "正在小结…" : ready + " 段可查看", busy);
   updateLiveActionButtons();
 }
 
@@ -642,9 +681,10 @@ function updateTimer() {
   if (!startTime) return;
   $("live-timer").textContent = formatTimer(recordedMs());
   const range = $("recording-range");
+  range.classList.toggle("hidden", paused || stopping);
+  if (paused || stopping) return;
   const lastEnd = [...liveSegments.values()].at(-1)?.end_ms || 0;
   range.textContent = disconnected ? "已断线 · 当前未录制" : segmentClock(lastEnd) + " – " + segmentClock(recordedMs()) + "　正在记录";
-  range.classList.remove("hidden");
 }
 
 function resolveLiveSpeakerLabel(spkKey, fallback) {
@@ -758,8 +798,35 @@ function clearPartial() {
 
 function wsUrl() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const tokQs = window.__tingjiLanToken ? `?token=${encodeURIComponent(window.__tingjiLanToken)}` : "";
-  return `${proto}//${location.host}/ws/realtime/${meetingId}${tokQs}`;
+  const url = new URL(`${proto}//${location.host}/ws/realtime/${meetingId}`);
+  if (window.__tingjiLanToken) url.searchParams.set("token", window.__tingjiLanToken);
+  if (paused) url.searchParams.set("paused", "1");
+  return url.href;
+}
+
+function pauseCapture() {
+  sessionGen += 1;
+  paused = true;
+  resuming = false;
+  releaseCapture();
+  document.title = "已暂停 · " + origTitle;
+  setStatus("已暂停 · 当前未录音");
+  updateTimer();
+  updateLiveActionButtons();
+}
+
+function togglePause() {
+  if (!isRecordingActive() || resuming || disconnected || ws?.readyState !== WebSocket.OPEN) return;
+  if (paused) {
+    resuming = true;
+    clearLiveError();
+    updateLiveActionButtons();
+    startCapture(++sessionGen);
+  } else {
+    // 先关设备，再通知服务端确认尾句并暂存。无需等待识别完成才能停止收音。
+    pauseCapture();
+    ws.send(JSON.stringify({ action: "pause" }));
+  }
 }
 
 function attachWsHandlers(sock) {
@@ -768,20 +835,30 @@ function attachWsHandlers(sock) {
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }
     if (d.type === "status") {
-      setStatus(d.message || "正在准备…");
+      if (!paused && !stopping) setStatus(d.message || "正在准备…");
     } else if (d.type === "ready") {
       disconnected = false;
       reconnectAttempts = 0;
-      document.title = origTitle;
+      if (!paused) document.title = origTitle;
       const recAct = $("live-rec-active");
       if (recAct) recAct.classList.remove("disconnected");
-      setStatus("正在实时记录 · 请说话");
+      if (!paused && !stopping) setStatus("正在实时记录 · 请说话");
       updateLiveActionButtons();
+    } else if (d.type === "recording_state") {
+      // 快速连按时可能迟到，回执不得自行开麦或回拨已续录的时钟。
+      if (paused && d.paused && !stopping && Number.isFinite(d.duration_ms)) {
+        sentSamples = Math.max(sentSamples, d.duration_ms * 16);
+        updateTimer();
+      }
     } else if (d.type === "sentence") {
+      if (d.seq && d.seq <= liveSentenceCount) return;
       clearPartial();
       appendSentence(d);
     } else if (d.type === "partial") {
-      updatePartial(d.text);
+      if (d.partial_rev != null && d.partial_rev <= partialRevision) return;
+      if (d.partial_rev != null) partialRevision = d.partial_rev;
+      if (d.text) updatePartial(d.text);
+      else clearPartial();
     } else if (d.type === "live_segments") {
       renderLiveSegments(d.segments || []);
     } else if (d.type === "checkpoint") {
@@ -799,8 +876,13 @@ function attachWsHandlers(sock) {
       const recAct = $("live-rec-active");
       if (recAct) recAct.classList.remove("disconnected");
       sentSamples = (d.duration_ms || 0) * 16;
-      updateTimer();
-      setStatus("已重连，继续实时记录…");
+      if (!stopping && (paused || d.paused)) {
+        pauseCapture();
+        if (!d.paused) ws.send(JSON.stringify({ action: "pause" }));
+      } else if (!stopping) {
+        updateTimer();
+        setStatus("已重连，继续实时记录…");
+      }
       liveSpeakerNames = Object.assign({}, d.speaker_names || {});
       liveSpeakerDefaults = {};
       const ul = $("live-lines");
@@ -809,6 +891,8 @@ function attachWsHandlers(sock) {
       unreadLines = 0;
       updateJumpBottomBtn();
       (d.sentences || []).forEach(appendSentence);
+      partialRevision = d.partial_rev || 0;
+      if (d.partial) updatePartial(d.partial);
       renderLiveSegments(d.segments || []);
       $("checkpoint-warning").classList.toggle("hidden", !d.checkpoint_failed);
       ws.send(JSON.stringify({ action: "interval", interval: Number(intervalSelect.value) }));
@@ -870,6 +954,7 @@ function attachWsHandlers(sock) {
 function enterReconnect() {
   if (disconnected) return;
   disconnected = true;
+  if (resuming) pauseCapture();
   disconnectAt = Date.now();
   reconnectAttempts = 0;
   document.title = "⚠ 已断线（未录制） - 伢记";
@@ -877,6 +962,7 @@ function enterReconnect() {
   if (recAct) recAct.classList.add("disconnected");
   // L11: 把最关键的「已断线·当前未录制」前置，窄窗绝不截断核心警告
   setStatus("已断线 · 当前未录制，自动重连中…", "warn");
+  updateLiveActionButtons();
   scheduleReconnect();
 }
 
@@ -907,6 +993,9 @@ function tryReconnect() {
 }
 
 function resetSessionForNewStart(isFreshAfterPrev) {
+  paused = false;
+  resuming = false;
+  document.title = origTitle;
   clearLiveError();
   showPermBanner("", false);
   setTitleSaveHint("", false);
@@ -914,6 +1003,7 @@ function resetSessionForNewStart(isFreshAfterPrev) {
   liveSegments.clear();
   $("checkpoint-warning").classList.add("hidden");
   liveSentenceCount = 0;
+  partialRevision = 0;
   hasSentAudio = false;
   unreadLines = 0;
   liveSpeakerNames = {};
@@ -987,137 +1077,121 @@ async function start() {
   ws = new WebSocket(wsUrl());
   attachWsHandlers(ws);
 
-  ws.onopen = async () => {
-    if (myGen !== sessionGen || stopping) return;
-    showPermBanner("", false);
-    if (hasNativeAudio) {
-      usingNativeCapture = true;
-      const sysStartHint = yajiBridge.platform === "win"
-        ? "正在启动系统音频内录（WASAPI）…"
-        : "正在启动系统音频内录（首次需授权）…";
-      setStatus(captureMode === "mic" ? "正在启动麦克风…" : sysStartHint);
-      yajiBridge.postAudio({
-        action: "start",
-        mode: captureMode,
-        attemptId: myGen,
-      });
-      return;
-    }
-
-    usingNativeCapture = false;
-    setStatus("连接成功，正在请求麦克风…");
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true },
-      });
-    } catch (e) {
-      if (myGen !== sessionGen) return;
-      showPermBanner("麦克风授权失败：" + e.message + "（请检查浏览器权限设置，并确保通过 localhost 或 HTTPS 访问）", false);
-      setStatus("麦克风授权失败", "err");
-      $("live-start").disabled = false;
-      setModeButtonsDisabled(false);
-      cleanupAudio(false);
-      if (ws) {
-        const old = ws;
-        ws = null;
-        try {
-          if (old.readyState === WebSocket.OPEN) old.send(JSON.stringify({ action: "abort" }));
-          old.close();
-        } catch {}
-      }
-      meetingId = null;
-      return;
-    }
-
-    // P0-05: 若等待授权期间已停录或连接断开，立刻释放麦克风轨，防止后台空转泄漏
-    if (myGen !== sessionGen || stopping || !ws || ws.readyState !== WebSocket.OPEN) {
-      stream.getTracks().forEach(t => t.stop());
-      return;
-    }
-    mediaStream = stream;
-
-    // 兼容 macOS WKWebView/Safari：按真实采样率实时线性重采样到 16000Hz Int16 PCM
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-    if (audioCtx.state === "suspended") {
-      try { await audioCtx.resume(); } catch {}
-    }
-    const inputRate = audioCtx.sampleRate || 16000;
-    const targetRate = 16000;
-    const src = audioCtx.createMediaStreamSource(mediaStream);
-    proc = audioCtx.createScriptProcessor(4096, 1, 1);
-    let lastMeterAt = 0;
-    proc.onaudioprocess = (e) => {
-      if (disconnected || !ws || ws.readyState !== WebSocket.OPEN) return;
-      const floats = e.inputBuffer.getChannelData(0);
-
-      const now = Date.now();
-      if (now - lastMeterAt > 250) {
-        lastMeterAt = now;
-        let peak = 0;
-        for (let i = 0; i < floats.length; i += 16) {
-          const v = Math.abs(floats[i]);
-          if (v > peak) peak = v;
-        }
-        updateMeters(peak, peak);
-      }
-
-      let pcmFloat = floats;
-      if (inputRate !== targetRate) {
-        const ratio = inputRate / targetRate;
-        const outLen = Math.max(1, Math.floor(floats.length / ratio));
-        pcmFloat = new Float32Array(outLen);
-        for (let i = 0; i < outLen; i++) {
-          const pos = i * ratio;
-          const idx = Math.floor(pos);
-          const frac = pos - idx;
-          const s0 = floats[idx] || 0;
-          const s1 = floats[Math.min(idx + 1, floats.length - 1)] || s0;
-          pcmFloat[i] = s0 + (s1 - s0) * frac;
-        }
-      }
-
-      const out = new Int16Array(pcmFloat.length);
-      for (let i = 0; i < pcmFloat.length; i++) {
-        out[i] = Math.max(-32768, Math.min(32767, Math.round(pcmFloat[i] * 32768)));
-      }
-      hasSentAudio = true;
-      ws.send(out.buffer);
-      sentSamples += out.length;
-    };
-    src.connect(proc);
-    proc.connect(audioCtx.destination);
-
-    $("live-start").classList.add("hidden");
-    $("live-stop").classList.remove("hidden");
-    $("live-stop").disabled = false;
-    const recAct = $("live-rec-active");
-    if (recAct) {
-      recAct.classList.remove("hidden");
-      recAct.classList.remove("disconnected");
-    }
-    startTime = Date.now();
-    timerInterval = setInterval(updateTimer, 1000);
-    setStatus(inputRate !== targetRate ? `已连接（${inputRate}Hz→16kHz），等待引擎就绪…` : "已连接，正在预热实时引擎…");
-    updateLiveActionButtons();
-  };
+  ws.onopen = () => startCapture(myGen);
 }
 
-function cleanupAudio(keepModeLocked) {
+// 重新收音只打开设备，沿用本场会议的连接、时钟、速记和字幕。
+function startCapture(myGen) {
+  openCapture(myGen).catch(err => {
+    if (myGen !== sessionGen || stopping) return;
+    captureFailed("无法启用麦克风，请检查设备和麦克风权限。" + (err.message || ""));
+  });
+}
+
+async function openCapture(myGen) {
+  if (myGen !== sessionGen || stopping || disconnected) return;
+  showPermBanner("", false);
+  if (hasNativeAudio) {
+    usingNativeCapture = true;
+    const sysStartHint = yajiBridge.platform === "win"
+      ? "正在启动系统音频内录（WASAPI）…"
+      : "正在启动系统音频内录（首次需授权）…";
+    setStatus(captureMode === "mic" ? "正在启动麦克风…" : sysStartHint);
+    yajiBridge.postAudio({
+      action: "start",
+      mode: captureMode,
+      attemptId: myGen,
+    });
+    return;
+  }
+
+  usingNativeCapture = false;
+  setStatus("连接成功，正在请求麦克风…");
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { sampleRate: 16000, channelCount: 1, echoCancellation: true },
+  });
+  // P0-05: 若等待授权期间已停录或连接断开，立刻释放麦克风轨，防止后台空转泄漏
+  if (myGen !== sessionGen || stopping || disconnected || !ws || ws.readyState !== WebSocket.OPEN) {
+    stream.getTracks().forEach(t => t.stop());
+    return;
+  }
+  mediaStream = stream;
+
+  // 兼容 macOS WKWebView/Safari：按真实采样率实时线性重采样到 16000Hz Int16 PCM
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (audioCtx.state === "suspended") {
+    await audioCtx.resume();
+  }
+  if (myGen !== sessionGen || stopping || disconnected || !audioCtx) return;
+  const inputRate = audioCtx.sampleRate || 16000;
+  const targetRate = 16000;
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  proc = audioCtx.createScriptProcessor(4096, 1, 1);
+  let lastMeterAt = 0;
+  proc.onaudioprocess = (e) => {
+    if (myGen !== sessionGen || paused || stopping || disconnected || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const floats = e.inputBuffer.getChannelData(0);
+
+    const now = Date.now();
+    if (now - lastMeterAt > 250) {
+      lastMeterAt = now;
+      let peak = 0;
+      for (let i = 0; i < floats.length; i += 16) {
+        const v = Math.abs(floats[i]);
+        if (v > peak) peak = v;
+      }
+      updateMeters(peak, peak);
+    }
+
+    let pcmFloat = floats;
+    if (inputRate !== targetRate) {
+      const ratio = inputRate / targetRate;
+      const outLen = Math.max(1, Math.floor(floats.length / ratio));
+      pcmFloat = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const s0 = floats[idx] || 0;
+        const s1 = floats[Math.min(idx + 1, floats.length - 1)] || s0;
+        pcmFloat[i] = s0 + (s1 - s0) * frac;
+      }
+    }
+
+    const out = new Int16Array(pcmFloat.length);
+    for (let i = 0; i < pcmFloat.length; i++) {
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(pcmFloat[i] * 32768)));
+    }
+    hasSentAudio = true;
+    ws.send(out.buffer);
+    sentSamples += out.length;
+  };
+  src.connect(proc);
+  proc.connect(audioCtx.destination);
+
+  captureStarted(inputRate !== targetRate ? `已连接（${inputRate}Hz→16kHz）` : "麦克风录音中");
+}
+
+function releaseCapture() {
   if (usingNativeCapture && hasNativeAudio) {
     yajiBridge.postAudio({ action: "stop" });
     usingNativeCapture = false;
   }
-  if (proc) { proc.disconnect(); proc = null; }
+  if (proc) { proc.onaudioprocess = null; proc.disconnect(); proc = null; }
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
   if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+  updateMeters(0, 0);
+}
+
+function cleanupAudio(keepModeLocked) {
+  releaseCapture();
+  $("live-pause").classList.add("hidden");
   const recAct = $("live-rec-active");
   if (recAct) {
     recAct.classList.add("hidden");
     recAct.classList.remove("disconnected");
   }
-  updateMeters(0, 0);
   if (!keepModeLocked) setModeButtonsDisabled(false);
 }
 
@@ -1125,6 +1199,8 @@ async function stop(navigateAfterUrl) {
   if (stopping) return;
   stopping = true;
   sessionGen += 1;
+  releaseCapture();
+  updateTimer();
   if (navigateAfterUrl) stopNavigateUrl = navigateAfterUrl;
   // L11: 保存期间锁定收音来源切换
   setModeButtonsDisabled(true);
@@ -1170,9 +1246,9 @@ if (backLink) {
     if (!isRecordingActive()) return;
     e.preventDefault();
     const ok = await confirmDialog("返回会议列表将结束本次实时记录并保存已录内容，确定继续？", {
-      title: "正在实时记录",
+      title: paused ? "录音已暂停" : "正在实时记录",
       okText: "停止并返回",
-      cancelText: "继续记录",
+      cancelText: paused ? "保持暂停" : "继续记录",
       danger: true,
     });
     if (ok) stop("/");
@@ -1187,6 +1263,7 @@ window.addEventListener("beforeunload", () => {
 });
 
 $("live-start").addEventListener("click", start);
+$("live-pause").addEventListener("click", togglePause);
 $("live-stop").addEventListener("click", () => stop());
 updateLiveActionButtons();
 
